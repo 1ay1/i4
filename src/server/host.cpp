@@ -11,6 +11,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/timerfd.h>
 #include <unistd.h>
 
 #include "../remote/frames.hpp"
@@ -26,6 +27,8 @@ constexpr std::uint64_t kListener = 1;
 constexpr std::uint64_t kRemoteListener = 2;
 constexpr std::uint64_t kUdp = 3;
 constexpr std::uint64_t kPeersListener = 4;
+constexpr std::uint64_t kPeersUdp = 5;
+constexpr std::uint64_t kClock = 6;
 constexpr std::uint64_t kHeadBase = 1u << 16;     // + head id
 constexpr std::uint64_t kLaunchBase = 1u << 20;   // + launch id
 constexpr std::uint64_t kWaylandBase = 1u << 24;  // + i4::wl's key
@@ -65,6 +68,12 @@ Host::Host(Options options, transport::Fd link_listener)
             peers_listener_ = std::move(*l);
         else
             std::fprintf(stderr, "i4d: cannot listen on %s\n", options_.peers_remote.c_str());
+        if (peers_listener_) {
+            if (auto u = transport::DatagramSocket::bind(options_.peers_remote))
+                peers_udp_.emplace(std::move(*u));
+            else
+                std::fprintf(stderr, "i4d: no UDP on %s: peers' frames go over TCP\n", options_.peers_remote.c_str());
+        }
     }
     display_.on_client_created([this](srv::Client& c) { greet(display_, c, &Host::forget); });
     publish_globals();
@@ -101,6 +110,12 @@ void Host::start() {
             peers_listener_reg_.emplace(std::move(*r));
     if (udp_)
         if (auto r = watch_(udp_->fd(), jaal::interest::read, kUdp)) udp_reg_.emplace(std::move(*r));
+    if (peers_udp_)
+        if (auto r = watch_(peers_udp_->fd(), jaal::interest::read, kPeersUdp)) peers_udp_reg_.emplace(std::move(*r));
+    if (peers_listener_) {
+        clock_ = transport::Fd{::timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK)};
+        if (auto r = watch_(clock_.get(), jaal::interest::read, kClock)) clock_reg_.emplace(std::move(*r));
+    }
     // The output is the first thing the session hears, like any other event.
     emit(ev::OutputReady{options_.output});
 }
@@ -113,6 +128,8 @@ void Host::release() {
     remote_listener_reg_.reset();
     peers_listener_reg_.reset();
     udp_reg_.reset();
+    peers_udp_reg_.reset();
+    clock_reg_.reset();
     // Launched apps outlive the session's loop (they are the user's), but
     // their exit watches do not.
     for (auto& [id, r] : launches_) r.exit.reset();
@@ -159,6 +176,10 @@ void Host::ready(const jaal::readiness& r) {
         read_udp();
     } else if (r.token == kPeersListener) {
         accept_peer();
+    } else if (r.token == kPeersUdp) {
+        read_peers_udp();
+    } else if (r.token == kClock) {
+        tick();
     }
 }
 

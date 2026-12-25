@@ -292,6 +292,7 @@ WAYLAND_DISPLAY=wayland-i4 alacritty &
 ./build/debug/i4-watch --run "split v; exec kitty"         # i4-msg: i4_control_v1 on i4-peers.wayland-i4
 ./build/debug/i4-wm                                        # the window manager, when no i4-head is there to be it
 ./build/debug/i4-head --peers                              # i4-head over the four roles: it is the window manager
+./build/debug/i4-head --desktop                            # an ordinary desktop instead: title bars, a panel, a launcher
 tools/headless.sh <tests/headless/head.sh                  # the same, driven and checked on a compositor nobody sees
 ```
 

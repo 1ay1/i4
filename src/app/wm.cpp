@@ -40,19 +40,14 @@ std::unique_ptr<wl::Connection> dial(const std::string& peers, const std::string
         if (!conn) std::fprintf(stderr, "i4-wm: no session at %s: %s\n", peers.c_str(), err.what.c_str());
         return conn;
     }
-    std::optional<transport::Key> key;
-    if (!key_arg.empty()) key = transport::parse_key(key_arg);
-    if (!key) key = transport::load_key(key_arg.empty() ? transport::default_key_path() : key_arg, false);
-    if (!key) {
-        std::fprintf(stderr, "i4-wm: a session across a network needs its pairing key: --key HEX or --key FILE\n");
-        return nullptr;
-    }
-    auto ch = transport::Channel::connect(peers, &*key);
-    if (!ch) {
+    const auto key = app::find_key("i4-wm", key_arg);
+    if (!key) return nullptr;
+    auto carrier = transport::NetworkCarrier::connect(peers, *key);
+    if (!carrier) {
         std::fprintf(stderr, "i4-wm: no session at %s\n", peers.c_str());
         return nullptr;
     }
-    return wl::Connection::adopt(std::make_unique<transport::ChannelCarrier>(std::move(*ch)));
+    return wl::Connection::adopt(std::move(*carrier));
 }
 
 }  // namespace
@@ -85,14 +80,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "i4-wm: %s is not an i4 session's (no i4_manager_v1)\n", address->c_str());
         return 1;
     }
-    // A carrier has bytes of its own to send late, and says so to nobody:
-    // look again soon.
-    const int patience = transport::Channel::is_tcp(*address) ? 100 : -1;
     std::optional<bool> said;
     while (true) {
         conn->flush();
         pollfd p{conn->fd(), static_cast<short>(conn->pending_output_bytes() > 0 ? POLLIN | POLLOUT : POLLIN), 0};
-        const int n = ::poll(&p, 1, patience);
+        const int n = ::poll(&p, 1, -1);
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 || ((p.revents & (POLLIN | POLLHUP | POLLERR)) != 0 && conn->ready() < 0) || conn->error()) break;
         if (const auto now = wm->manages(); now && said != now) {

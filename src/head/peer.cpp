@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <utility>
 
@@ -20,6 +21,9 @@
 #include <i4/wl/registry.hpp>
 
 #include "../manager/wire.hpp"
+#include "../remote/tiles.hpp"
+#include "../remote/video.hpp"
+#include "../transport/carrier.hpp"
 #include "i4/base/match.hpp"
 
 namespace i4::head {
@@ -47,13 +51,12 @@ std::uint32_t now_ms() { return static_cast<std::uint32_t>(now_us() / 1000); }
 
 D::state pressed(bool down) { return down ? D::state::pressed : D::state::released; }
 
-/// All `size` bytes of `fd`, which is closed.
-std::string slurp(BorrowedFd borrowed, std::size_t size) {
-    const OwnedFd fd{borrowed.get()};
+/// The first `size` bytes of `fd`, or as many as it has.
+std::string slurp(int fd, std::size_t size) {
     std::string out(size, '\0');
     std::size_t got = 0;
-    while (fd && got < size) {
-        const auto n = ::pread(fd.get(), out.data() + got, size - got, static_cast<off_t>(got));
+    while (got < size) {
+        const auto n = ::pread(fd, out.data() + got, size - got, static_cast<off_t>(got));
         if (n <= 0) break;
         got += static_cast<std::size_t>(n);
     }
@@ -61,9 +64,22 @@ std::string slurp(BorrowedFd borrowed, std::size_t size) {
     return out;
 }
 
+/// `bytes` as a file, for whoever takes pixels as memory.
+OwnedFd file_of(const std::vector<std::byte>& bytes) {
+    OwnedFd fd{::memfd_create("i4-frame", MFD_CLOEXEC)};
+    std::size_t put = 0;
+    while (fd && put < bytes.size()) {
+        const auto n = ::pwrite(fd.get(), bytes.data() + put, bytes.size() - put, static_cast<off_t>(put));
+        if (n <= 0) return {};
+        put += static_cast<std::size_t>(n);
+    }
+    return fd;
+}
+
 class RolePeer final : public Peer {
 public:
-    explicit RolePeer(std::unique_ptr<Connection> conn) : conn_(std::move(conn)) {}
+    /// `net`: what carries `conn` across a network; null on one machine.
+    RolePeer(std::unique_ptr<Connection> conn, transport::NetworkCarrier* net) : conn_(std::move(conn)), net_(net) {}
 
     /// false: that is not a session's peers' socket.
     bool attach() {
@@ -85,11 +101,13 @@ public:
     }
 
     int fd() const override { return conn_->fd(); }
-    bool wants_write() const override { return conn_->pending_output_bytes() > 0; }
+    bool wants_write() const override { return !net_ && conn_->pending_output_bytes() > 0; }
     void flush() override { conn_->flush(); }
 
     std::optional<std::vector<Heard>> receive() override {
         if (conn_->ready() < 0 || conn_->error()) return std::nullopt;
+        if (net_ && ready_)
+            for (const auto& l : net_->lost()) output_->send<O::requests::refresh>(l.node, 0u);
         conn_->flush();
         return std::exchange(heard_, {});
     }
@@ -100,11 +118,29 @@ public:
     }
 
     void resize(Size<space::Desktop> size) override {
-        output_->send<O::requests::mode>(size.width, size.height, 120u, 60000u);
+        size_ = size;
+        say_mode();
         if (!std::exchange(ready_, true)) {
-            output_->send<O::requests::encoding>(O::encoding::buffer, O::chroma::none, 0u, 0u, 0u, 0u);
+            if (net_) {
+                output_->send<O::requests::encoding>(O::encoding::tiles, O::chroma::none, 0u, 0u, 0u, 0u);
+                say_video();
+            } else {
+                output_->send<O::requests::encoding>(O::encoding::buffer, O::chroma::none, 0u, 0u, 0u, 0u);
+            }
             output_->send<O::requests::encoding>(O::encoding::raw, O::chroma::none, 0u, 0u, 0u, 0u);
         }
+        output_->send<O::requests::ready>();
+        conn_->flush();
+    }
+
+    void refreshes(std::chrono::nanoseconds period) override {
+        if (period.count() <= 0) return;
+        const auto mhz = 1'000'000'000'000 / period.count();
+        // What is measured wavers.
+        if (std::abs(mhz - refresh_) * 50 <= refresh_) return;
+        refresh_ = mhz;
+        if (!ready_) return;
+        say_mode();
         output_->send<O::requests::ready>();
         conn_->flush();
     }
@@ -133,7 +169,13 @@ public:
                     output_->send<O::requests::format>(f.fourcc, static_cast<std::uint32_t>(f.modifier >> 32),
                                                        static_cast<std::uint32_t>(f.modifier));
                 }
-                if (ready_) output_->send<O::requests::ready>();
+                const auto scale = static_cast<std::uint32_t>(std::max(1, x.scale));
+                const bool rescaled = scale != std::exchange(scale_, scale);
+                const bool other = x.video_hw != std::exchange(hardware_, x.video_hw);
+                if (!ready_) return;
+                if (rescaled) say_mode();
+                if (net_ && other) say_video();
+                output_->send<O::requests::ready>();
             },
             [&](const link::up::Sequenced&) {}, [&](const link::up::Hello&) {}, [&](const link::up::Request&) {},
             [&](const auto& input) {
@@ -152,6 +194,16 @@ private:
         Size<space::Buffer> size{};
         std::variant<link::down::ShmLayout, link::down::DmabufLayout> layout{};
     };
+
+    void say_mode() {
+        output_->send<O::requests::mode>(size_->width, size_->height, scale_ * 120u, static_cast<std::uint32_t>(refresh_));
+    }
+
+    /// The video this head decodes, and whether its hardware does.
+    void say_video() {
+        if (!remote::video_available()) return;
+        output_->send<O::requests::encoding>(O::encoding::hevc, O::chroma::yuv444, 8u, 8192u, 8192u, hardware_ ? 1u : 0u);
+    }
 
     void say(const link::up::Key& k) {
         if (!keymap_sent_ && mods_ != k.mods) {
@@ -202,7 +254,8 @@ private:
             hear_device();
             for (const auto& input : std::exchange(early_, {})) match(input, [this](const auto& x) { say(x); });
         });
-        o.on<O::events::node>([this](std::uint32_t node, std::uint32_t, std::uint32_t, O::kind) {
+        o.on<O::events::node>([this](std::uint32_t node, std::uint32_t, std::uint32_t, O::kind kind) {
+            nodes_[node].popup = kind == O::kind::popup;
             nodes_[node].window = wm::WindowId{node};
         });
         o.on<O::events::geometry>(
@@ -226,13 +279,37 @@ private:
         });
         o.on<O::events::frame>([this](std::uint32_t node, std::uint32_t generation, std::uint32_t, std::uint32_t input,
                                       std::int32_t w, std::int32_t h, std::uint32_t, O::encoding encoding, O::flags flags,
-                                      BorrowedFd bytes, std::uint32_t) {
-            auto fds = std::make_shared<std::vector<transport::Fd>>();
-            fds->emplace_back(bytes.get());
-            if (encoding != O::encoding::raw || any(flags & O::flags::zstd)) return;
-            heard_.push_back(Message{
-                link::down::Content{wm::WindowId{node}, generation, {w, h}, link::down::ShmLayout{0, w * 4, any(flags & O::flags::alpha)}, input},
-                std::move(fds)});
+                                      BorrowedFd bytes, std::uint32_t size) {
+            transport::Fd fd{bytes.get()};
+            if (w <= 0 || h <= 0 || w > 32768 || h > 32768) return;
+            const bool alpha = any(flags & O::flags::alpha), alone = any(flags & O::flags::alone);
+            link::down::Content c{wm::WindowId{node}, generation, {w, h}, link::down::ShmLayout{0, w * 4, alpha}, input};
+            if (encoding == O::encoding::raw) {
+                if (any(flags & O::flags::zstd)) {
+                    const auto packed = slurp(fd.get(), size);
+                    const auto px = remote::unsqueeze(std::as_bytes(std::span{packed}),
+                                                      static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4);
+                    auto file = px ? file_of(*px) : OwnedFd{};
+                    if (!file) return lost(node);
+                    fd = transport::Fd{file.release()};
+                }
+                auto fds = std::make_shared<std::vector<transport::Fd>>();
+                fds->push_back(std::move(fd));
+                heard_.push_back(Message{std::move(c), std::move(fds)});
+                return;
+            }
+            auto data = slurp(fd.get(), size);
+            if (data.size() != size) return lost(node);
+            if (encoding == O::encoding::tiles) {
+                auto e = remote::from_bytes(std::as_bytes(std::span{data}), alpha, alone);
+                if (!e) return lost(node);
+                c.layout = std::move(*e);
+            } else if (encoding == O::encoding::hevc) {
+                c.layout = link::down::Video{link::down::Codec::hevc, alone, std::move(data)};
+            } else {
+                return;  // not one this head named
+            }
+            heard_.push_back(Message{std::move(c)});
         });
         o.on<O::events::buffer>([this](Ref<B> made) {
             auto b = std::make_unique<Buffer>(Buffer{adopt(Proxy<B, 1>{conn_.get(), made.id}), ++described_});
@@ -276,11 +353,15 @@ private:
         d.on<D::events::cursor_image>(
             [look](std::int32_t w, std::int32_t h, std::int32_t hot_x, std::int32_t hot_y, BorrowedFd pixels) {
                 const bool sane = w > 0 && h > 0 && w <= 512 && h <= 512;
+                const OwnedFd fd{pixels.get()};
                 link::down::CursorImage image{w, h, hot_x, hot_y,
-                                              slurp(pixels, sane ? static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4 : 0)};
+                                              slurp(fd.get(), sane ? static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4 : 0)};
                 if (image.valid()) look({std::move(image)});
             });
     }
+
+    /// A frame of `node` that cannot be read: what comes next would build on it.
+    void lost(std::uint32_t node) { output_->send<O::requests::refresh>(node, 0u); }
 
     void hear_control() {
         control_->on<C::events::app>([this](std::string_view id, std::string_view name, std::string_view comment,
@@ -294,6 +375,7 @@ private:
     }
 
     std::unique_ptr<Connection> conn_;
+    transport::NetworkCarrier* net_;  // in conn_
     /// Kept: its events outlive the bindings.
     std::optional<Registry<Core>> globals_{};
     std::unique_ptr<manager::Wire> wire_{};
@@ -304,6 +386,10 @@ private:
     std::optional<Unique<D, 1>> device_{};
     std::vector<link::Input> early_{};
     bool ready_ = false, keymap_sent_ = false;
+    std::optional<Size<space::Desktop>> size_{};
+    std::uint32_t scale_ = 1;
+    std::int64_t refresh_ = 60000;  // mHz
+    bool hardware_ = true;  // until the decoder shows otherwise
     std::string keymap_{};
     wm::Mods mods_{};
     std::uint32_t serial_ = 0;
@@ -318,11 +404,21 @@ private:
 
 }  // namespace
 
-std::unique_ptr<Peer> Peer::connect(const std::string& socket) {
-    Error err;
-    auto conn = Connection::connect(err, socket.c_str());
+std::unique_ptr<Peer> Peer::connect(const std::string& address, const transport::Key* key) {
+    std::unique_ptr<Connection> conn;
+    transport::NetworkCarrier* net = nullptr;
+    if (transport::Channel::is_tcp(address)) {
+        if (!key) return nullptr;
+        auto carrier = transport::NetworkCarrier::connect(address, *key);
+        if (!carrier) return nullptr;
+        net = carrier->get();
+        conn = Connection::adopt(std::move(*carrier));
+    } else {
+        Error err;
+        conn = Connection::connect(err, address.c_str());
+    }
     if (!conn) return nullptr;
-    auto peer = std::make_unique<RolePeer>(std::move(conn));
+    auto peer = std::make_unique<RolePeer>(std::move(conn), net);
     return peer->attach() ? std::move(peer) : nullptr;
 }
 

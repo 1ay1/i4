@@ -55,6 +55,7 @@ void Host::forget_peer(srv::Client& c) {
         if (m.object.first == &c) managers.push_back(id);
     for (const auto id : managers) drop_manager(id);
     peer_ids_.erase(&c);
+    carriers_.erase(&c);
 }
 
 void Host::bind_control(srv::Client& client, std::uint32_t version, id_t id) {

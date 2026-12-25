@@ -5,6 +5,7 @@
 //   conform_net.cpp    a link that behaves like a network (delay, jitter, loss)
 //   conform_head.cpp   a head with no screen: types, and times each answer
 //   conform_control.cpp  a control peer: i4_control_v1, request by request
+//   conform_peer.cpp   the head of --latency --peers: the same, over the four roles
 //   conform_input.cpp  an input peer and an app: i4_input_v1, edge by edge
 //   conform_presenter.cpp  a presenter and an app: i4_presenter_v1, pixel by pixel
 //   conform_gpu.cpp    GPU buffers of known pixels, for that app
@@ -31,6 +32,10 @@
 #include <vector>
 
 #include "../transport/channel.hpp"
+
+namespace i4::transport {
+class NetworkCarrier;
+}
 
 namespace i4::wl {
 class Connection;
@@ -126,9 +131,13 @@ struct Peers {
     [[nodiscard]] bool across() const { return key != nullptr; }
 };
 
+/// The same typing, over i4_input_v1 and i4_presenter_v1.
+[[nodiscard]] Measured measure(const Peers& peers, const Typing& typing);
+
 /// A Wayland connection to it, on the socket or in lanes over the network
-/// (protocols/i4/README.md, "Across a network"). null: said why.
-[[nodiscard]] std::unique_ptr<wl::Connection> dial(const Peers& peers);
+/// (protocols/i4/README.md, "Across a network"). null: said why. `link`: what
+/// carries it, if it is one; it lives as long as the connection.
+[[nodiscard]] std::unique_ptr<wl::Connection> dial(const Peers& peers, transport::NetworkCarrier** link = nullptr);
 
 // -- the control peer ------------------------------------------------------------
 

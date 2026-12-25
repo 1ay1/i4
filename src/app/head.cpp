@@ -1,14 +1,20 @@
 // src/app/head.cpp — i4-head: attach a mayag window to a session.
 //
-//   i4-head [--link PATH | --link tcp:HOST:PORT | --peers [NAME]] [--super] [--terminal CMD]
+//   i4-head [--link PATH | --link tcp:HOST:PORT | --peers [NAME | tcp:HOST:PORT]] [--key HEX|FILE] [--super] [--terminal CMD]
 //
 // --peers attaches over the four roles (protocols/i4/) to the session on
-// this machine named, or the only one: i4-head is then its window manager.
+// this machine named, or the only one, or one on another machine (i4d
+// --peers-remote tcp::PORT): i4-head is then its window manager.
 //
 // --link tcp:HOST:PORT attaches to a session on another machine (i4d
 // --remote tcp::PORT); frames arrive as compressed changed tiles.
 //
 // $mod+d opens the launcher: the session's apps, fuzzy-searched.
+//
+// --desktop is an ordinary desktop instead of i3 (head/desktop.hpp): title
+// bars, a panel, windows that overlap. It is over the four roles, so --peers
+// is meant if it is not said; and $mod is Super, for Alt+arrows and the like
+// are applications' own there.
 //
 // $mod is Alt by default, so a head running inside another compositor does
 // not fight its Super bindings; --super for a head that owns the screen.
@@ -17,6 +23,7 @@
 #include <cstdlib>
 #include <string>
 
+#include "../head/desktop.hpp"
 #include "../head/head.hpp"
 #include "../head/host.hpp"
 #include "native_mode.hpp"
@@ -28,7 +35,7 @@ namespace {
 
 /// $mod+Return's terminal, and what terminal apps from the launcher run in:
 /// $TERMINAL, else the first of the usual ones on $PATH. (Both run on the
-/// session's machine; a remote head will ask the session instead.)
+/// session's machine: across a network its own $TERMINAL is meant instead.)
 std::string find_terminal() {
     if (const char* t = std::getenv("TERMINAL"); t && *t) return t;
     const std::string dirs = std::getenv("PATH") ? std::getenv("PATH") : "/usr/bin";
@@ -64,50 +71,45 @@ int main(int argc, char** argv) {
     // keeps the user's scaled mode (more space, one refresh slower).
     bool native_mode = std::getenv("I4_NATIVE") != nullptr;
     bool scaled = std::getenv("I4_SCALED") != nullptr;
+    bool desktop = false;
     if (const char* v = std::getenv("I4_VSYNC"); v && *v) vsync = *v != '0';
-    head::options.terminal = find_terminal();
+    std::string terminal;
     for (int i = 1; i < argc; ++i) {
         const std::string_view a = argv[i];
         if (a == "--super") head::options.mod = wm::Mod::super;
+        else if (a == "--desktop") desktop = true;
         else if (a == "--link" && i + 1 < argc) path = argv[++i];
         else if (a == "--peers") peers = i + 1 < argc && argv[i + 1][0] != '-' ? argv[++i] : "";
         else if (a == "--key" && i + 1 < argc) key_arg = argv[++i];
-        else if (a == "--terminal" && i + 1 < argc) head::options.terminal = argv[++i];
+        else if (a == "--terminal" && i + 1 < argc) terminal = argv[++i];
         else if (a == "--vsync") vsync = true;
         else if (a == "--fullscreen") fullscreen = true;
         else if (a == "--native") native_mode = fullscreen = true;
         else if (a == "--scaled") scaled = true;
         else if (a == "--immediate") vsync = false;
     }
+    if (desktop) {
+        head::options.mod = wm::Mod::super;
+        if (!peers) peers = "";
+    }
 
     // Across a network the link is encrypted, with the session's pairing
     // key: --key HEX, or --key FILE, or $I4_KEY, or ~/.config/i4/remote.key.
     std::optional<transport::Key> key;
-    if (transport::Channel::is_tcp(path)) {
-        if (key_arg.empty())
-            if (const char* e = std::getenv("I4_KEY"); e && *e) key_arg = e;
-        if (!key_arg.empty()) key = transport::parse_key(key_arg);
-        if (!key) key = transport::load_key(key_arg.empty() ? transport::default_key_path() : key_arg, false);
-        if (!key) {
-            std::fprintf(stderr,
-                         "i4-head: a network session needs its pairing key: --key HEX (i4d prints it when started "
-                         "with --remote), or put it in %s\n",
-                         transport::default_key_path().c_str());
-            return 1;
-        }
-    }
+    const bool remote = transport::Channel::is_tcp(peers ? *peers : path);
+    if (remote && !(key = app::find_key("i4-head", key_arg))) return 1;
+    head::options.terminal = !terminal.empty() ? terminal : peers && remote ? "${TERMINAL:-foot}" : find_terminal();
     std::unique_ptr<transport::Channel> link;
     std::unique_ptr<head::Peer> peer;
 #if defined(I4_HEAD_PEERS)
     if (peers) {
-        const auto socket = app::find_peers("i4-head", runtime ? runtime : "/tmp", *peers);
-        if (!socket) return 1;
-        peer = head::Peer::connect(*socket);
+        const auto address = app::find_peers("i4-head", runtime ? runtime : "/tmp", *peers);
+        if (!address) return 1;
+        peer = head::Peer::connect(*address, key ? &*key : nullptr);
         if (!peer) {
-            std::fprintf(stderr, "i4-head: no session at %s\n", socket->c_str());
+            std::fprintf(stderr, "i4-head: no session at %s%s\n", address->c_str(), remote ? ", or it refused this key" : "");
             return 1;
         }
-        path.clear();
     }
 #else
     if (peers) {
@@ -163,17 +165,21 @@ int main(int argc, char** argv) {
 
     jaal::run_options opt;
     opt.kernel = mayag::detail::kernel_options(cfg);
-    using Host = head::Host<head::Head, mayag::platform::Native>;
-    auto host = peer ? Host{window, std::move(cfg), std::move(peer)} : Host{window, std::move(cfg), std::move(*link)};
     head::options.peers = !link;
-    // Across a network, frames come by datagram (UDP, the same port): a lost
-    // packet never stalls the next frame. I4_TCP_ONLY=1 keeps them on TCP.
-    if (key && std::getenv("I4_TCP_ONLY") == nullptr)
-        if (auto u = transport::DatagramSocket::connect(path)) host.use_datagrams(std::move(*u));
-    if (transport::Channel::is_tcp(path)) remote::warm_up();
+    if (remote) remote::warm_up();
     // I4_NO_DMABUF=1 forces the shm path (for comparison). Across a network
     // nothing can be imported: clients render to shm, i4d sends tiles.
-    head::options.zero_copy = std::getenv("I4_NO_DMABUF") == nullptr && !transport::Channel::is_tcp(path);
-    head::options.remote = transport::Channel::is_tcp(path);
+    head::options.zero_copy = std::getenv("I4_NO_DMABUF") == nullptr && !remote;
+    head::options.remote = remote;
+    if (desktop) {
+        head::Host<head::Desktop, mayag::platform::Native> host{window, std::move(cfg), std::move(peer)};
+        return jaal::run<head::Desktop>(host, std::move(opt));
+    }
+    using Host = head::Host<head::Head, mayag::platform::Native>;
+    auto host = peer ? Host{window, std::move(cfg), std::move(peer)} : Host{window, std::move(cfg), std::move(*link)};
+    // Across a network, frames come by datagram (UDP, the same port): a lost
+    // packet never stalls the next frame. I4_TCP_ONLY=1 keeps them on TCP.
+    if (link && key && std::getenv("I4_TCP_ONLY") == nullptr)
+        if (auto u = transport::DatagramSocket::connect(path)) host.use_datagrams(std::move(*u));
     return jaal::run<head::Head>(host, std::move(opt));
 }

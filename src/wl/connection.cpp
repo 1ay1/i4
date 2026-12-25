@@ -95,8 +95,15 @@ void Connection::close() {
     if (fd_ >= 0) {
         // A carrier closes its own, when the connection goes: a message may
         // still be sent (a handle's destructor), and has to end somewhere.
-        if (lanes_) ::shutdown(fd_, SHUT_RDWR);
-        else ::close(fd_);
+        if (lanes_) {
+            // What is queued goes first, if the link still moves.
+            auto& c = lanes_->carrier();
+            pollfd p{c.stream_fd(), POLLOUT, 0};
+            while (c.wants_write() && ::poll(&p, 1, 100) > 0 && c.flush()) {}
+            ::shutdown(c.stream_fd(), SHUT_RDWR);
+        } else {
+            ::close(fd_);
+        }
         fd_ = -1;
     }
     // Descriptors the compositor sent that no handler claimed. SCM_RIGHTS put
@@ -184,8 +191,8 @@ void Connection::message_ended(std::size_t header, wire::id_t made) {
 bool Connection::flush_carried() {
     if (fd_ < 0) return false;
     bool ok = lanes_->flush(out_);
-    while (ok && lanes_->carrier().wants_write()) {
-        pollfd p{fd_, POLLOUT, 0};
+    while (ok && !lanes_->carrier().writes_itself() && lanes_->carrier().wants_write()) {
+        pollfd p{lanes_->carrier().stream_fd(), POLLOUT, 0};
         if (::poll(&p, 1, -1) < 0 && errno != EINTR) ok = false;
         else ok = lanes_->carrier().flush();
     }

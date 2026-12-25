@@ -31,6 +31,7 @@
 
 #include "../remote/tiles.hpp"
 #include "../remote/video.hpp"
+#include "../transport/carrier.hpp"
 #include "conform.hpp"
 
 namespace i4::conform {
@@ -358,7 +359,7 @@ int presenter(const std::string& display, const Peers& peers) {
         }
         auto& b = buffers[turn ^= 1];
         if (patch)
-            patched = picture + 1000;
+            patched = patched != 0 ? patched + 1 : picture + 1000;
         else
             ++picture, patched = 0;
         for (std::int32_t y = 0; y < height; ++y)
@@ -412,7 +413,8 @@ int presenter(const std::string& display, const Peers& peers) {
            "a frame acknowledged before ready is not_ready");
 
     // -- the presenter ------------------------------------------------------------
-    auto peer = dial(peers);
+    transport::NetworkCarrier* link = nullptr;
+    auto peer = dial(peers, &link);
     if (!peer) return 2;
     auto peer_globals = Registry<Core>::discover(*peer, Proxy<wl_display>{peer.get(), 1});
     auto bound = peer_globals.bind<P, 1>();
@@ -468,9 +470,14 @@ int presenter(const std::string& display, const Peers& peers) {
     // press: the frame then says 42, and still answers 41.)
     expect(frames.size() == 2 && (frames[1].input == 41 || frames[1].input == 42),
            "which says how far into this connection's input the application had been sent");
-    expect(app->roundtrip() && callbacks == 0, "the application's frame callback waits for shown");
-    output.send<O::requests::shown>(node, 2u, 0u, 0u, 0u, 0u);
-    expect(until(both, [&] { return callbacks == 1; }), "and fires on it");
+    if (peers.across()) {
+        expect(until(both, [&] { return callbacks == 1; }), "the application may draw again though the far screen has said nothing");
+        output.send<O::requests::shown>(node, 2u, 0u, 0u, 0u, 0u);
+    } else {
+        expect(app->roundtrip() && callbacks == 0, "the application's frame callback waits for shown");
+        output.send<O::requests::shown>(node, 2u, 0u, 0u, 0u, 0u);
+        expect(until(both, [&] { return callbacks == 1; }), "and fires on it");
+    }
 
     // A frame lost: asked for again, the same pixels under the next number.
     output.send<O::requests::refresh>(node, 0u);
@@ -524,6 +531,32 @@ int presenter(const std::string& display, const Peers& peers) {
         expect(until(both, [&] { return tf.size() >= 3; }) && tiles(tf[2]) && any(tf[2].flags & O::flags::alone) && every(tf[2]) &&
                    tf[2].damage.empty() && tf[2].shows(shows),
                "refresh is answered with a frame that stands alone");
+        if (link) {
+            // A small change, and none of its datagrams arrive.
+            const auto fine = link->by_datagram();
+            paint(false, true);
+            const auto t = tf.size();
+            expect(until(both, [&] { return tf.size() > t && tf.back().shows(shows); }) && link->by_datagram() > fine,
+                   "across a network a small change comes by datagram");
+            (void)link->lost();
+            const auto seen = tf.size();
+            std::vector<remote::DatagramLane::Lost> lost;
+            link->deafen(true);
+            paint(false, true);
+            const auto of_tiles = [&] {
+                for (const auto& l : link->lost()) lost.push_back(l);
+                return std::ranges::find(lost, remote::DatagramLane::Lost{out.id(), node}) != lost.end();
+            };
+            expect(until(both, of_tiles) && tf.size() == seen, "one whose every datagram is lost is known to be, and by which node");
+            // The next builds on it, and arrives: it must not be drawn.
+            link->deafen(false);
+            paint(false, true);
+            expect(app->roundtrip() && peer->roundtrip() && peer->roundtrip() && tf.size() == seen, "what builds on it is held back");
+            expect(until(both, [&] { return frames.back().shows(shows); }), "and a screen of whole frames has gone on without it");
+            out.send<O::requests::refresh>(node, 0u);
+            expect(until(both, [&] { return tf.size() > seen; }) && any(tf.back().flags & O::flags::alone) && tf.back().shows(shows),
+                   "until a refresh brings the application's pixels again");
+        }
 
         // This end stops reading while the application draws on: more than a
         // link holds. What it then reads is not all of it, and ends with now.
@@ -749,6 +782,53 @@ int presenter(const std::string& display, const Peers& peers) {
     direct.send<O::requests::ready>();
     expect(until(both, [&] { return placed.nodes[node].w == 636 && placed.nodes[node].h == 476; }) && placed.scenes.size() == 2,
            "a later mode resizes the session's output, and the window on it, as arrangement 2");
+    }
+
+    // -- a screen far away: it says shown 100 ms after a frame came -----------------
+    if (peers.across()) {
+        using namespace std::chrono_literals;
+        Screen far{peer.get()};
+        auto out = own(role.send<P::requests::create_output>("conform-far", std::span<const std::byte>{}));
+        watch(out, far);
+        out.send<O::requests::mode>(800, 600, 120u, 60000u);
+        out.send<O::requests::encoding>(O::encoding::tiles, O::chroma::none, 0u, 0u, 0u, 0u);
+        out.send<O::requests::encoding>(O::encoding::raw, O::chroma::none, 0u, 0u, 0u, 0u);
+        out.send<O::requests::ready>();
+        const auto& ff = far.frames;
+        expect(until(both, [&] { return !ff.empty(); }), "a screen far away has the window's frame");
+        std::vector<std::pair<Clock::time_point, std::uint32_t>> due;
+        std::size_t heard = 0, said = 0;
+        // The application draws whenever it may. How many frames came.
+        const auto animate = [&](std::chrono::milliseconds time, bool patch, bool says) {
+            const auto before = ff.size();
+            const auto end = Clock::now() + time;
+            auto drawn = callbacks;
+            paint(true, patch);
+            (void)until(both, [&] {
+                const auto now = Clock::now();
+                for (; heard < ff.size(); ++heard) due.emplace_back(now + 100ms, ff[heard].generation);
+                for (; says && said < due.size() && due[said].first <= now; ++said)
+                    out.send<O::requests::shown>(node, due[said].second, 0u, 0u, 0u, 0u);
+                peer->flush();
+                if (callbacks != drawn) {
+                    drawn = callbacks;
+                    paint(true, patch);
+                    app->flush();
+                }
+                return now >= end;
+            });
+            return ff.size() - before;
+        };
+        const auto frames_a_second = animate(1000ms, true, true);
+        std::printf("        %zu frames in a second, 100 ms from shown\n", frames_a_second);
+        expect(frames_a_second >= 40 && frames_a_second <= 63, "it is sent a frame a refresh, not one a round trip");
+        const auto unheard = animate(600ms, false, false);
+        std::printf("        %zu whole pictures in 600 ms, none said to be shown\n", unheard);
+        expect(unheard >= 1 && unheard <= 6, "one that says nothing is not sent frame after frame");
+        (void)animate(600ms, true, true);
+        expect(until(both, [&] { return ff.back().shows(shows); }), "and once it does, it has the newest");
+        out.send<O::requests::destroy>();
+        (void)peer->roundtrip();
     }
 
     // The window goes: so does its node, as the next arrangement.

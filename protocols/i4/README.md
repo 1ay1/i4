@@ -4,13 +4,14 @@
 buffer and hevc encodings). These files define the protocol
 `docs/DESIGN.md` describes.
 i4d serves them on its peers' socket (below), and with `--peers-remote
-tcp:HOST:PORT` across a network, in the control and blob lanes over TCP; no
-datagram lane yet. `i4-conform --control`, `--input`, `--presenter` and
+tcp:HOST:PORT` across a network: the control and blob lanes over TCP, and the
+datagram lane over UDP on the same port, where it gets through.
+`i4-conform --control`, `--input`, `--presenter` and
 `--manager` check them against a real i4d, the last three over the
-network too (`--across`). `i4-head --peers` uses all four on this machine;
-without that, and across a network, it and i4d still speak the older link
-(`include/i4/link/protocol.hpp`). The build turns this XML into C++ types and compiles them with every other
-protocol.
+network too (`--across`). `i4-head --peers` uses all four, on this machine or
+(`--peers tcp:HOST:PORT`) across a network; without that, it and i4d still
+speak the older link (`include/i4/link/protocol.hpp`). The build turns this
+XML into C++ types and compiles them with every other protocol.
 
 Until a peer claims the session, a window manager inside i4d arranges it: an
 i3, whose tree i4-head holds a replica of. `holder` calls it `none`, so a
@@ -43,8 +44,9 @@ Not yet as the manager XML says, each for want of something not built:
 
 - The session has one output, which every presenter and head shows. It is
   the one `output` a manager is told of, and `local` is never sent.
-- Decorations are accepted and drawn by nobody. `decoration` does nothing
-  and `decoration_hint` is never sent: every window is told to draw none.
+- Decorations are accepted and drawn by nobody. `decoration` does nothing:
+  every window whose `decoration_hint` is not `client_only` is told to draw
+  none.
 - `hide(cold)` is `hide(warm)`, and neither slows a window down.
 - `origin` and `asks(attention)` are never sent, and `keyboard` is only ever
   `window` or `none` (there are no layer surfaces).
@@ -53,8 +55,9 @@ Not yet as the manager XML says, each for want of something not built:
 
 Not yet as the input XML says, each for want of something not built:
 
-- `stamp` is accepted and waits for nothing. In one ordered lane a commit
-  arrives before the input stamped with it; the datagram lane will need it.
+- `stamp` is accepted and waits for nothing: a commit is in the same ordered
+  lane as the input stamped with it, and arrives before it. Only `position`
+  datagrams (not sent yet) will need it.
 - `touch_*`, `text`, `preedit` and `delete_surrounding` reach nobody (i4d
   has no `wl_touch` or text-input yet). Their serials are counted.
 - Every device is at the session's one output, whatever `get_device` names.
@@ -80,14 +83,19 @@ Not yet as the presenter XML says:
   buffer made before an output that cannot sample it joined is not shown
   there.
 - The session's one output is as big as the last `mode` any presenter made
-  ready, for all of them. `scale` is recorded and ignored: it is 1.
+  ready, for all of them. Applications render at the largest `scale` of any
+  of them, to the nearest whole one.
 - What a later `ready` adds (an encoding, a `format`) stays: nothing an
   output takes is taken back.
 - `scene` comes to the session's manager too, for its own commits: such a
   head ignores it.
-- There is no frame clock: an application's frame callback fires on
-  `shown`, as with a head today, and the times in it are not used.
-- Nodes are windows' main surfaces only: no popup, subsurface, layer or
+- The server has the frame clock only for an output across a network: there
+  an application may draw again a refresh of the output after it last might,
+  and what is sent and not yet `shown` is bounded by what the path carries
+  (`src/server/pace.hpp`). On one machine a frame callback fires on `shown`.
+  The times in `shown` are not used by either: the clock is not in phase with
+  the output's, and there is no presentation feedback.
+- Nodes are windows' main surfaces and their popups: no subsurface, layer or
   decoration nodes (title bars are not drawn). `source` and `settled` are
   never sent.
 - `resume` is not honoured (`token` is sent, never accepted), and
@@ -233,7 +241,11 @@ first byte of a packet names its lane:
 ```
 0x00  control   the rest is whole Wayland messages
 0x01  blob      the rest is one blob record
+0x02  frame     u32 number, u32 after, u32 object, u32 node, then one blob
+                record, or nothing: it was sent on the datagram lane
 ```
+
+`0x02` is only sent once the datagram lane is in use (below).
 
 The control lane's bytes are counted from 0 in each direction; that offset
 is what the datagram lane's tail and ack refer to.
@@ -241,8 +253,10 @@ is what the datagram lane's tail and ack refer to.
 ### The datagram lane (UDP, WebTransport datagrams)
 
 Each datagram is sealed as today (`src/transport/datagram.hpp`): `u64 token |
-u64 packet number | ChaCha20-Poly1305(payload)`. The payload is sections,
-back to back, to the end of the datagram:
+u64 packet number | ChaCha20-Poly1305(payload)`, at most 1200 bytes of it all.
+The connecting side speaks first, and every 50 ms after; the lane is in use
+once the server has heard it. The payload is sections, back to back, to the
+end of the datagram:
 
 ```
 section
@@ -254,25 +268,35 @@ section
 
 | Kind | Body | Meaning |
 |------|------|---------|
-| 1 fragment | fragment header + bytes | a piece of a blob record (below) |
+| 1 fragment | `u32 after` + `u32 object` + fragment header + bytes | a piece of a blob record that holds a frame (below) |
 | 2 tail | `u64 offset` + whole Wayland messages | a copy of the sender's control lane from `offset` |
 | 3 ack | `u64 offset` | the sender has every control byte of the peer's below `offset` |
 | 4 position | `u64 born` + `u32 sequence` + one Wayland message | `motion`, `touch_motion` or `drag`, for the object `born` names (as in a blob record; never kept, only applied or dropped); apply only if `sequence` is newer than the last applied for that object (and finger) |
-| 5 hello | empty | "I am here": keeps address mappings and radios awake |
+| 5 hello | empty | "I am here", when there is nothing else to say (i4 sends an ack) |
 
-**Tail.** A sender puts in every datagram the control bytes its peer has not
-acked, oldest first, as many whole messages as fit. The receiver splices
-them in by offset and drops what it already has. The stream stays the
-truth and still carries every byte; the tail only gets there first. One
-lost packet therefore delays a key, a commit or a `shown` by nothing.
+A receiver skips kinds it does not know. i4 does not send `position` yet:
+motion is in the tail like the rest.
 
-**Fragments.** A blob record is cut and protected as today
-(`src/remote/frames.hpp`):
+**Tail.** A sender repeats the control bytes its peer has not acked, oldest
+first, as many whole messages as fit, when it has sent new ones (twice) and
+with every hello. The receiver splices them in by offset, drops what it
+already has, and ignores a tail that starts past it. The stream stays the
+truth and still carries every byte; the tail only gets there first. One lost
+packet therefore delays a key, a commit or a `shown` by nothing.
+
+The tail never passes a blob record on the stream (a keymap, say): control
+bytes after one are not repeated until the peer has acked past it, which it
+can only have done by reading the stream. So nothing overtakes what it may
+depend on. Frames, which depend on nothing but frames, do not stop it.
+
+**Fragments.** Only records that hold a frame go by datagram, and not those
+above 128 KiB (a socket's usual buffer holds no larger burst). They are cut
+and protected as today (`src/remote/frames.hpp`):
 
 ```
 fragment header (20 bytes)
-  u32  frame        rises by one per record sent on this lane
-  u32  node         the node the record's frame is for; 0 if none
+  u32  frame        its number: from 1, rising by one per frame sent once the lane is in use
+  u32  node         the node the frame is for
   u16  index        < data_count: data; else parity of group (index - data_count)
   u16  data_count
   u32  total        the record's bytes
@@ -282,9 +306,26 @@ fragment header (20 bytes)
 
 Fragment `i` is in group `i % groups`; each group's parity is the XOR of its
 fragments, so one loss in a group is rebuilt on arrival. A record of one
-fragment is sent three times. The sender chooses `group` from the loss it
-is seeing. A record lost beyond repair is answered with
-`i4_output_v1.refresh`.
+fragment is sent three times. (i4 uses groups of 8; choosing it from the loss
+is later work.)
+
+**Order and loss.** `after` is the number of the frame of that node this one
+builds on: the last one sent, or 0 if it stands alone. Its top bit says that
+one went on the stream. The receiver, for each output (`object`) and node:
+
+- passes on a frame that stands alone, or whose `after` was the last passed on;
+- drops one with a lower number than the last passed on;
+- keeps any other until what it builds on arrives.
+
+Every frame is also announced on the stream (packet `0x02`), so that one that
+was lost whole, with none after it, is missed too. When something is missing,
+is not on the stream, and nothing has arrived for the node for 25 ms, the
+frame is lost: the presenter sends `i4_output_v1.refresh`, again after 250 ms,
+500 ms and so on, five times at most. The answer stands alone and goes on the
+stream, so a path that loses every datagram still shows every window.
+
+The first numbered frame of a node goes on the stream, with `after` 0: it may
+build on one sent there before the lane was in use.
 
 ## Frame encodings
 

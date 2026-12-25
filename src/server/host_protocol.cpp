@@ -170,6 +170,7 @@ void Host::forget(srv::Client& c) {
     std::erase_if(buffers_, [&](const auto& kv) { return kv.first.first == &c; });
     std::erase_if(params_, [&](const auto& kv) { return kv.first.first == &c; });
     std::erase_if(regions_, [&](const auto& kv) { return kv.first.first == &c; });
+    std::erase_if(positioners_, [&](const auto& kv) { return kv.first.first == &c; });
     std::erase_if(feedbacks_, [&](const auto& f) { return f.first == &c; });
     std::erase_if(timelines_, [&](const auto& kv) { return kv.first.first == &c; });
     std::erase_if(offers_, [&](const auto& kv) { return kv.first.first == &c || kv.second.first == &c; });
@@ -188,6 +189,8 @@ void Host::enter_outputs(Surface& s) {
 void Host::rescale() {
     std::int32_t want = 1;
     for (const auto& [id, h] : heads_) want = std::max(want, h.scale);
+    for (const auto& [output, o] : presenters_)
+        if (o.ready) want = std::max(want, static_cast<std::int32_t>(std::clamp((o.scale + 60) / 120, 1u, 4u)));
     if (want == scale_) return;
     scale_ = want;
     std::fprintf(stderr, "i4d: clients render at scale %d\n", scale_);
@@ -295,6 +298,7 @@ bool Surface::covered(std::int32_t width, std::int32_t height) const {
 void Host::committed(Surface& s) {
     s.buffer_scale = s.pending_scale;
     s.opaque = s.pending_opaque;
+    if (s.pending_geometry) s.geometry = s.pending_geometry;
     // linux-drm-syncobj's commit rules, checked before anything is applied.
     if (s.explicit_sync && s.pending.attach && *s.pending.attach) {
         using E = wp_linux_drm_syncobj_surface_v1::error;
@@ -318,7 +322,7 @@ void Host::committed(Surface& s) {
     const auto n = ++s.commits;
 
     if (!s.toplevel) {
-        // Not a window (subsurface, popup, cursor): nothing shows it yet, so
+        // Not a window or a popup (a subsurface, a cursor): nothing shows it yet, so
         // its frames are answered now and the client keeps going; a release
         // point is signalled at once (the buffer is never read).
         if (s.cursor) cursor_committed(s);
@@ -333,10 +337,18 @@ void Host::committed(Surface& s) {
         const wm::WindowId w{next_window_++};
         t.life = life::Mapped{w};
         windows_[w] = {s.client, s.id};
+        if (t.popup && !ask_popup(s)) {
+            // What it belongs to is gone, or was never shown.
+            windows_.erase(w);
+            t.life = life::Unmapped{};
+            srv::Resource<xdg_popup, xdg_version>{s.client, t.xdg_toplevel}.send<xdg_popup::events::popup_done>();
+            if (release) syncobjs_.signal(release->timeline->handle, release->value);
+            return answer_frames(*s.client, frames, now_ms());
+        }
         // On the session's output: toolkits that size buffers by the
         // outputs a surface is on (GLFW, so kitty) learn its scale here.
         enter_outputs(s);
-        emit(ev::Mapped{w, t.info, t.hints});
+        if (!t.popup) emit(ev::Mapped{w, t.info, t.hints});
         for (const auto& [what, value] : std::exchange(t.asked, {})) emit(ev::Asked{w, what, value});
     }
     // Damage with no buffer belongs to the newest frame, which may still be
@@ -439,8 +451,15 @@ void Host::show(Surface& s, std::optional<id_t> buffer, std::optional<SyncPoint>
                          w.value, static_cast<unsigned long long>(t.generation));
         const auto px = match(buffers_[{s.client, *buffer}], [](const auto& b) { return Size<space::Desktop>{b.width, b.height}; });
         const auto scale = std::max(1, s.buffer_scale);
-        emit(ev::Committed{w, t.generation, {px.width / scale, px.height / scale}, answers});
+        emit(ev::Committed{w, t.generation, {px.width / scale, px.height / scale}, answers,
+                           t.popup && s.geometry ? s.geometry->origin : Point<space::Desktop>{}});
         return;
+    }
+    if (t.popup && s.content) {
+        // A menu put away, and maybe used again: then it asks again.
+        windows_.erase(w);
+        t.life = life::Unmapped{};
+        emit(ev::Unmapped{w});
     }
     // Detached: nothing is on screen from this surface any more, and what
     // comes next is new from edge to edge whatever its damage says.
@@ -486,17 +505,29 @@ void Host::bind_shm(srv::Client& client, std::uint32_t version, id_t id) {
 void Host::bind_xdg(srv::Client& client, std::uint32_t version, id_t id) {
     auto l = std::make_shared<srv::RequestListener<xdg_wm_base>>();
 
-    l->on<xdg_wm_base::requests::create_positioner>([](srv::NewObject<xdg_positioner> p) {
+    l->on<xdg_wm_base::requests::create_positioner>([this, &client](srv::NewObject<xdg_positioner> p) {
+        const Key key{&client, p.id()};
+        positioners_[key] = {};
+        const auto with = [this, key](auto edit) {
+            return [this, key, edit](auto... v) {
+                if (const auto it = positioners_.find(key); it != positioners_.end()) edit(it->second, v...);
+            };
+        };
+        using I = std::int32_t;
         auto pl = std::make_shared<srv::RequestListener<xdg_positioner>>();
-        pl->on<xdg_positioner::requests::destroy>([] {});
-        pl->on<xdg_positioner::requests::set_size>([](std::int32_t, std::int32_t) {});
-        pl->on<xdg_positioner::requests::set_anchor_rect>([](std::int32_t, std::int32_t, std::int32_t, std::int32_t) {});
-        pl->on<xdg_positioner::requests::set_anchor>([](xdg_positioner_anchor) {});
-        pl->on<xdg_positioner::requests::set_gravity>([](xdg_positioner_gravity) {});
-        pl->on<xdg_positioner::requests::set_constraint_adjustment>([](xdg_positioner_constraint_adjustment) {});
-        pl->on<xdg_positioner::requests::set_offset>([](std::int32_t, std::int32_t) {});
+        pl->on<xdg_positioner::requests::destroy>([this, key] { positioners_.erase(key); });
+        pl->on<xdg_positioner::requests::set_size>(with([](Positioner& x, I w, I h) { x.size = {w, h}; }));
+        pl->on<xdg_positioner::requests::set_anchor_rect>(
+            with([](Positioner& x, I left, I top, I w, I h) { x.anchor_rect = {left, top, w, h}; }));
+        pl->on<xdg_positioner::requests::set_anchor>(
+            with([](Positioner& x, xdg_positioner_anchor v) { x.anchor = static_cast<std::uint32_t>(v); }));
+        pl->on<xdg_positioner::requests::set_gravity>(
+            with([](Positioner& x, xdg_positioner_gravity v) { x.gravity = static_cast<std::uint32_t>(v); }));
+        pl->on<xdg_positioner::requests::set_constraint_adjustment>(
+            with([](Positioner& x, xdg_positioner_constraint_adjustment v) { x.adjust = static_cast<std::uint32_t>(v); }));
+        pl->on<xdg_positioner::requests::set_offset>(with([](Positioner& x, I dx, I dy) { x.offset = {dx, dy}; }));
         pl->on<xdg_positioner::requests::set_reactive>([] {});
-        pl->on<xdg_positioner::requests::set_parent_size>([](std::int32_t, std::int32_t) {});
+        pl->on<xdg_positioner::requests::set_parent_size>([](I, I) {});
         pl->on<xdg_positioner::requests::set_parent_configure>([](std::uint32_t) {});
         p.bind<xdg_version>(pl);
     });
@@ -504,6 +535,7 @@ void Host::bind_xdg(srv::Client& client, std::uint32_t version, id_t id) {
     l->on<xdg_wm_base::requests::get_xdg_surface>([this, &client, version](srv::NewObject<xdg_surface> xs, Ref<wl_surface> ws) {
         const id_t sid = ws.id;
         const id_t xsid = xs.id();
+        if (auto* s = surface(&client, sid)) s->xdg_surface = xsid;
         auto xl = std::make_shared<srv::RequestListener<xdg_surface>>();
 
         xl->on<xdg_surface::requests::get_toplevel>([this, &client, sid, xsid, version](srv::NewObject<xdg_toplevel> t) {
@@ -575,19 +607,40 @@ void Host::bind_xdg(srv::Client& client, std::uint32_t version, id_t id) {
             t.bind<xdg_version>(tl);
         });
 
-        xl->on<xdg_surface::requests::get_popup>([&client, xsid](srv::NewObject<xdg_popup> p, Ref<xdg_surface>, Ref<xdg_positioner>) {
-            // Configured so the client never waits; popup content is not
-            // composited yet.
+        xl->on<xdg_surface::requests::get_popup>([this, &client, sid, xsid](srv::NewObject<xdg_popup> p, Ref<xdg_surface> parent,
+                                                                            Ref<xdg_positioner> at) {
+            auto* s = surface(&client, sid);
+            if (!s) return;
+            auto& top = s->toplevel.emplace();
+            top.xdg_surface = xsid;
+            top.xdg_toplevel = p.id();
+            auto& popup = top.popup.emplace();
+            for (const auto& [key, x] : surfaces_)
+                if (parent && key.first == &client && x && x->xdg_surface == parent.id) popup.parent = key.second;
+            if (const auto it = positioners_.find({&client, at.id}); it != positioners_.end()) popup.at = it->second;
+
+            const auto with = [this, &client, sid](auto edit) {
+                return [this, &client, sid, edit](auto... v) {
+                    if (auto* x = surface(&client, sid); x && x->toplevel && x->toplevel->popup) edit(*x, v...);
+                };
+            };
             auto pl = std::make_shared<srv::RequestListener<xdg_popup>>();
-            pl->on<xdg_popup::requests::grab>([](Ref<wl_seat>, std::uint32_t) {});
-            pl->on<xdg_popup::requests::reposition>([](Ref<xdg_positioner>, std::uint32_t) {});
-            pl->on<xdg_popup::requests::destroy>([] {});
-            auto popup = p.bind<xdg_version>(pl);
-            popup.send<xdg_popup::events::configure>(0, 0, 1, 1);
-            srv::Resource<xdg_surface, xdg_version>{&client, xsid}.send<xdg_surface::events::configure>(
-                client.display()->next_serial());
+            pl->on<xdg_popup::requests::grab>(
+                with([](Surface& x, Ref<wl_seat>, std::uint32_t) { x.toplevel->popup->grab = true; }));
+            pl->on<xdg_popup::requests::reposition>(with([this](Surface& x, Ref<xdg_positioner> to, std::uint32_t token) {
+                if (const auto it = positioners_.find({x.client, to.id}); it != positioners_.end()) x.toplevel->popup->at = it->second;
+                if (is<life::Mapped>(x.toplevel->life)) (void)ask_popup(x, token);
+            }));
+            pl->on<xdg_popup::requests::destroy>(with([this](Surface& x) {
+                destroyed(x);
+                x.toplevel.reset();
+            }));
+            p.bind<xdg_version>(pl);
         });
-        xl->on<xdg_surface::requests::set_window_geometry>([](std::int32_t, std::int32_t, std::int32_t, std::int32_t) {});
+        xl->on<xdg_surface::requests::set_window_geometry>(
+            [this, &client, sid](std::int32_t x, std::int32_t y, std::int32_t w, std::int32_t h) {
+                if (auto* s = surface(&client, sid)) s->pending_geometry = Rect<space::Desktop>{x, y, w, h};
+            });
         // The session numbers its Configures and i4d sends them by that
         // number, so this is ev::Committed::answers from the next commit on.
         xl->on<xdg_surface::requests::ack_configure>([this, &client, sid](std::uint32_t serial) {
@@ -701,12 +754,26 @@ void Host::bind_subcompositor(srv::Client& client, std::uint32_t version, id_t i
 void Host::bind_decoration(srv::Client& client, std::uint32_t version, id_t id) {
     auto l = std::make_shared<srv::RequestListener<zxdg_decoration_manager_v1>>();
     l->on<zxdg_decoration_manager_v1::requests::get_toplevel_decoration>(
-        [](srv::NewObject<zxdg_toplevel_decoration_v1> d, Ref<xdg_toplevel>) {
+        [this, &client](srv::NewObject<zxdg_toplevel_decoration_v1> d, Ref<xdg_toplevel> of) {
+            // Its manager is told whether somebody else can draw its frame.
+            using Hint = wl::proto::i4_window_v1::decoration_hint;
+            const auto hint = [this, &client, id = of.id](Hint what) {
+                for (auto& [key, x] : surfaces_) {
+                    if (key.first != &client || !x || !x->toplevel || x->toplevel->xdg_toplevel != id) continue;
+                    auto& top = *x->toplevel;
+                    top.hints.frame = static_cast<std::uint32_t>(what);
+                    if (const auto* m = std::get_if<life::Mapped>(&top.life)) emit(ev::Retitled{m->window, top.info, top.hints});
+                    return;
+                }
+            };
             auto dl = std::make_shared<srv::RequestListener<zxdg_toplevel_decoration_v1>>();
-            dl->on<zxdg_toplevel_decoration_v1::requests::set_mode>([](zxdg_toplevel_decoration_v1_mode) {});
-            dl->on<zxdg_toplevel_decoration_v1::requests::unset_mode>([] {});
-            dl->on<zxdg_toplevel_decoration_v1::requests::destroy>([] {});
+            dl->on<zxdg_toplevel_decoration_v1::requests::set_mode>([hint](zxdg_toplevel_decoration_v1_mode mode) {
+                hint(mode == zxdg_toplevel_decoration_v1_mode::client_side ? Hint::prefers_client : Hint::prefers_none);
+            });
+            dl->on<zxdg_toplevel_decoration_v1::requests::unset_mode>([hint] { hint(Hint::either); });
+            dl->on<zxdg_toplevel_decoration_v1::requests::destroy>([hint] { hint(Hint::client_only); });
             d.bind<1>(dl).send<zxdg_toplevel_decoration_v1::events::configure>(zxdg_toplevel_decoration_v1::mode::server_side);
+            hint(Hint::either);
         });
     l->on<zxdg_decoration_manager_v1::requests::destroy>([] {});
     client.bind_resource<zxdg_decoration_manager_v1, 1>(id, l, version);
@@ -737,6 +804,32 @@ void Host::handle(const fx::Configure& e) {
     srv::Resource<xdg_toplevel, xdg_version>{s->client, t.xdg_toplevel}.send<xdg_toplevel::events::configure>(
         std::max(0, e.size.width), std::max(0, e.size.height), bytes);
     srv::Resource<xdg_surface, xdg_version>{s->client, t.xdg_surface}.send<xdg_surface::events::configure>(e.number);
+}
+
+bool Host::ask_popup(Surface& s, std::optional<std::uint32_t> token) {
+    const auto& t = *s.toplevel;
+    const auto* parent = surface(s.client, t.popup->parent);
+    const auto* in = parent && parent->toplevel ? std::get_if<life::Mapped>(&parent->toplevel->life) : nullptr;
+    if (!in) return false;
+    emit(ev::PopupAsked{std::get<life::Mapped>(t.life).window, in->window, t.popup->at,
+                        parent->geometry ? parent->geometry->origin : Point<space::Desktop>{}, t.popup->grab, token});
+    return true;
+}
+
+void Host::handle(const fx::PlacePopup& e) {
+    auto* s = surface(e.window);
+    if (!s || !s->toplevel || !s->toplevel->popup) return;
+    const srv::Resource<xdg_popup, xdg_version> popup{s->client, s->toplevel->xdg_toplevel};
+    if (e.token) popup.send<xdg_popup::events::repositioned>(*e.token);
+    popup.send<xdg_popup::events::configure>(e.rect.origin.x, e.rect.origin.y, std::max(1, e.rect.size.width),
+                                             std::max(1, e.rect.size.height));
+    srv::Resource<xdg_surface, xdg_version>{s->client, s->toplevel->xdg_surface}.send<xdg_surface::events::configure>(
+        display_.next_serial());
+}
+
+void Host::handle(const fx::Dismiss& e) {
+    if (auto* s = surface(e.window); s && s->toplevel && s->toplevel->popup)
+        srv::Resource<xdg_popup, xdg_version>{s->client, s->toplevel->xdg_toplevel}.send<xdg_popup::events::popup_done>();
 }
 
 void Host::handle(const fx::Close& e) {

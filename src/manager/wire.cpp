@@ -105,7 +105,17 @@ struct Wire::Impl {
             k->object.on<W::events::id>([facts](std::uint32_t id) { facts().id = id; });
             k->object.on<W::events::app_id>([facts](std::string_view s) { facts().app_id = s; });
             k->object.on<W::events::title>([facts](std::string_view s) { facts().title = s; });
-            k->object.on<W::events::parent>([facts](Ref<W> p) { facts().dialog = static_cast<bool>(p); });
+            k->object.on<W::events::parent>([this, facts](Ref<W> p) {
+                auto& f = facts();
+                f.dialog = static_cast<bool>(p);
+                const auto it = std::ranges::find_if(windows, [&](const auto& w) { return p && w->object.ref().id == p.id; });
+                f.parent = it == windows.end() ? 0 : (*it)->facts.id;
+            });
+            k->object.on<W::events::decoration_hint>(
+                // (Chrome prefers its own, and draws it whatever it is told.)
+                [facts](W::decoration_hint h) {
+                    facts().own_frame = h == W::decoration_hint::client_only || h == W::decoration_hint::prefers_client;
+                });
             k->object.on<W::events::size_hints>([facts](std::int32_t min_w, std::int32_t min_h, std::int32_t max_w, std::int32_t max_h) {
                 facts().min = {min_w, min_h};
                 facts().max = {max_w, max_h};
@@ -113,6 +123,7 @@ struct Wire::Impl {
             k->object.on<W::events::dimensions>([facts](std::int32_t x, std::int32_t y) { facts().drew = {x, y}; });
             k->object.on<W::events::asks>([facts](W::ask what, std::uint32_t value) {
                 if (what == W::ask::fullscreen) facts().fullscreen = value != 0;
+                facts().asked.push_back({static_cast<Ask>(what), value});
             });
             k->object.on<W::events::interacted>([this, k] { hear(news::Interacted{k->facts.id}); });
             k->object.on<W::events::closed>([facts] { facts().closed = true; });
@@ -140,6 +151,7 @@ struct Wire::Impl {
             if (std::exchange(w->changed, false)) {
                 batch.facts.windows.push_back(w->facts);
                 w->facts.fullscreen.reset();  // asked once
+                w->facts.asked.clear();
             }
         batch.facts.properties = std::exchange(properties, {});
         hear(std::move(batch));
@@ -173,8 +185,10 @@ struct Wire::Impl {
                 [&](const order::States& x) {
                     // Tiled on every edge: no client shadows, corners or resize handles.
                     with(x.window, [&](auto& w) {
-                        w.template send<W::requests::states>(x.fullscreen ? S::fullscreen
-                                                                          : S::tiled_left | S::tiled_right | S::tiled_top | S::tiled_bottom);
+                        auto s = x.fullscreen ? S::fullscreen : S::tiled_left | S::tiled_right | S::tiled_top | S::tiled_bottom;
+                        if (x.maximized) s = s | S::maximized;
+                        if (x.resizing) s = s | S::resizing;
+                        w.template send<W::requests::states>(s);
                     });
                 },
                 [&](const order::Border& x) {
@@ -196,6 +210,7 @@ struct Wire::Impl {
                     if (control) control->send<C::requests::spawn>(++spawns, x.command, x.output);
                 },
                 [&](const order::Store& x) { role.send<M::requests::set_property>(x.key, bytes(x.value)); },
+                [&](const order::Capabilities& x) { role.send<M::requests::capabilities>(static_cast<M::capabilities>(x.bits)); },
                 [&](const order::Claim& x) { role.send<M::requests::claim>(x.replace ? 1u : 0u); },
                 [&](const order::Bind& x) {
                     if (const auto sym = keysym(x.chord.key)) role.send<M::requests::bind_sym>(x.id, mods_of(x.chord.mods), sym);

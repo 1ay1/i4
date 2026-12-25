@@ -1,14 +1,14 @@
 # i4d as an open display server
 
 **Status: the protocol is written and its four roles are served, and i4-head
-can use them on one machine (`--peers`).** The four roles are specified in
+can use them (`--peers`), on one machine and across a network.** The four roles are specified in
 `protocols/i4/` (XML, plus `README.md` for how messages are carried and for
 what is served short of the XML), validated by
 `wayland-scanner`, compiled as libwayland's own generated C (a ctest), and
 compiled into C++ types by the build. i4d serves all four on a second
 socket. `i4-wm` is a window manager over it, and `i4-head --peers` a whole
-head, window manager included; without that flag, and across a network,
-i4-head still speaks the older link. `ARCHITECTURE.md` describes what runs; this describes where the server is going, and why.
+head, window manager included; without that flag i4-head still speaks the
+older link. `ARCHITECTURE.md` describes what runs; this describes where the server is going, and why.
 
 ## Goal
 
@@ -307,21 +307,25 @@ The targets in promise 2 are targets, not measurements.
   dropped by offset. This generalises today's input-sent-twice to
   everything small. Frame parity adapts to the loss actually seen instead
   of a fixed one in eight.
-- **Clients draw on the head's clock, not on its acknowledgements.** Today
-  a frame callback fires when the head says `shown`
-  (`session.cpp`, `fx::FramesDone`), so a client draws one frame per round
-  trip: at a 40 ms round trip that is 25 frames a second whatever the
-  screen can do. Instead the server runs each output's frame clock itself,
-  locked to the head's refresh from the times in `shown`, and lets as many
-  frames be in flight as the round trip needs. Callbacks are phased so a
-  frame lands at the head just before it latches, not just after.
-- **The queue is always empty.** Today a frame's datagrams leave in one
-  burst (`Host::send_frame`), and the only brake is that a client draws
-  once per `shown`. Taking that brake off (above) makes a real one
-  necessary. The server paces what it sends, estimates the path from
-  `arrived` times (delay rising means back off, before anything is lost),
-  and when it cannot send a frame it drops it for the next one: a head is
-  shown the newest frame, never a backlog.
+- **Clients draw on the head's clock, not on its acknowledgements.** If a
+  frame callback fired when the head says `shown`, a client would draw one
+  frame per round trip: at 40 ms that is 25 frames a second whatever the
+  screen can do. So across a network the server runs each output's frame
+  clock itself (`Host::tick`), and lets as many frames be in flight as the
+  round trip needs: a screen that answers 100 ms late is sent 56 frames a
+  second, not 10 (`i4-conform --presenter --across`). A window that was
+  still is let draw again at once, so a key typed after a pause does not
+  wait for a tick.
+  To do: lock the clock to the head's refresh from the times in `shown`, so
+  that a frame lands just before the head latches, not just after.
+- **The queue is always empty.** With that brake off, another is needed:
+  what is sent and not yet shown is bounded by what the path carries in its
+  empty time and one refresh (`server/pace.hpp`). Delay rising means back
+  off, before anything is lost, and a frame that cannot be sent is dropped
+  for the next one: a head is shown the newest frame, never a backlog.
+  `tests/test_pace.cpp` runs it over simulated paths of 1 to 10 MB/s and 4
+  to 120 ms: a frame waits behind about one other, and the narrow ones are
+  at least 70% used. To do: a frame's datagrams still leave in one burst.
 - **Exactness is progressive, sharpness is not.** Text and small changes
   are always lossless tiles. When a large change cannot fit the path, or
   the head decodes 4:2:0 only, it goes as video marked `exact = false` and
@@ -384,6 +388,24 @@ percentile there is 1.1 to 1.4 ms against a median of 0.25 to 0.4 (it was
 1.5 to 1.8 before i4d asked for a short scheduler slice, below); and
 medians over the simulated paths came out between 0.4 and 2.4 ms from run
 to run.
+
+`--latency --peers` types the same keys over the four roles instead of the
+older link, and `I4_TCP_ONLY=1` takes the datagram lane away. 200 keys a
+link, three rounds of each in turn, release, load 4 to 10 on 12 cores; the
+range of the three, in milliseconds, path included:
+
+| | older link | four roles | four roles, TCP only |
+|---|---|---|---|
+| LAN, median | 0.9 to 1.1 | 0.9 to 1.3 | |
+| LAN, 99th | 1.3 to 1.7 | 1.3 to 1.9 | |
+| Wi-Fi (1% lost), median | 5.8 to 6.1 | 6.0 to 6.4 | 7.9 to 8.1 |
+| Wi-Fi, 99th | 8.0 to 9.0 | 8.8 to 9.2 | 28.6 to 29.1 |
+| mobile (2% lost), median | 68.3 to 68.4 | 68.5 to 69.1 | 76.3 to 76.9 |
+| mobile, 99th | 81.4 to 83.0 | 79.0 to 83.5 | 233 to 234 |
+
+The path is simulated (a lost TCP segment arrives two round trips late), a
+frame is one changed tile, and nothing else is on the link: it says what the
+lane is for, and not yet that promise 2 holds on a real one.
 
 ### Against another compositor
 
@@ -577,8 +599,11 @@ Each step leaves ctest green and i4-head working.
    application's damage (`i4-conform --presenter` checks the pixels one by
    one). All of it
    crosses a network as well, over the sealed TCP link in the control and
-   blob lanes (`i4d --peers-remote`, `i4-conform --across`). Next: the
-   datagram lane (`protocols/i4/README.md`); `h264`, `av1` and 4:2:0 come
+   blob lanes, and by datagram where UDP gets through: frames with parity,
+   and control bytes repeated until acknowledged (`remote/lane.hpp`, which
+   `tests/test_lane.cpp` starves of a fifth of its datagrams;
+   `i4d --peers-remote`, `i4-conform --across`; what it gains is under
+   "Measured by the protocol itself"). `h264`, `av1` and 4:2:0 come
    with the codec profiles of step 9. i4-head cannot move
    yet: what it asks of the session (`up::Request`, against its replica of
    `wm::State`) becomes a manager's commits in step 5.
@@ -599,18 +624,30 @@ Each step leaves ctest green and i4-head working.
    its model (`tests/test_brain.cpp`); `manager.cpp` is who manages and
    when, and `wire.cpp` the wire. i4-wm draws no title bars, so under it
    tabs cannot be told apart yet (decorations, step 7).
-   `i4-head --peers` is the session's window manager on this machine: a
-   chord is decided in the head and drawn with no round trip, and
+   `i4-head --peers` is the session's window manager, on this machine or
+   (`--peers tcp:HOST:PORT`) across a network, where it is sent tiles and
+   video: a chord is decided in the head and drawn with no round trip, and
    `head/peer.cpp` is all that knows the four roles. While another manages
    it draws the scene it is sent, and takes over when somebody gives it a
    command. A real one is run on a compositor nobody sees by
-   `tools/headless.sh` (ctest `headless_head`).
-   Next: make that the default once it has been lived with. Across a
-   network it needs the datagram lane first (step 3), and a head that
-   decodes what it is sent there, so the old link goes only after those.
-6. The server's frame clock, pacing and rate control; the control tail;
-   adaptive parity.
-7. Nodes: subsurfaces, popups, layer-shell, decorations.
+   `tools/headless.sh`: here, across the link, and losing a fifth of its
+   datagrams (ctest `headless_head*`).
+   `i4-head --desktop` is a second manager on the same wire, for people who
+   want no i3: windows that overlap, with title bars, a panel and a
+   launcher. The policy is `manager/stack.cpp`, pure as `brain.cpp` is; what
+   a press does is `head/desktop.cpp`, and what is where `head/shell.cpp`
+   (`tests/test_stack.cpp`, `tests/test_desktop.cpp`, ctest
+   `headless_desktop_*`). It draws its title bars itself, so another head
+   does not show them.
+   Next: make `--peers` the default once it has been lived with. Then the old
+   link goes, once i4-watch, i4-preview and a head on an OS without this
+   Wayland layer (macOS, Windows) have moved off it.
+6. The server's frame clock and the bound on what is in flight are there
+   (`server/pace.hpp`), and so is the control tail. Still open: the clock's
+   phase, pacing within a frame, adaptive parity.
+7. Nodes: subsurfaces, layer-shell, decorations. (Popups are there:
+   `server/popup.cpp` has xdg_positioner's rules, and a menu is a node over
+   its window. The old link does not show them.)
 8. `raw`, the Python manager and the browser head in CI.
 9. Progressive exactness and video without keyframes; codec profiles.
 10. Device keys and grants; WebTransport; touch and text; clipboard.

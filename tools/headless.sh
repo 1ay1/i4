@@ -1,7 +1,7 @@
 #!/bin/sh
 # tools/headless.sh — a real i4-head on a real i4d, on nobody's desktop.
 #
-#   tools/headless.sh [-b debug|release|asan | -d DIR] [-s SECONDS] [-r RENDERER] [-- i4-head args] <<'EOF'
+#   tools/headless.sh [-b debug|release|asan | -d DIR] [-s SECONDS] [-r RENDERER] [-n] [-- i4-head args] <<'EOF'
 #   key -M alt -k Return            # wtype's words, to i4-head
 #   tree '\[1: .*foot'              # wait until the session's tree matches
 #   shot one                        # $out/one.png
@@ -11,17 +11,20 @@
 # i4d and i4-head run in the same one. Nothing here can reach the session it
 # is started from: no display, no seat, no i3 socket is inherited. Returns
 # within SECONDS (default 20) plus a 2 s teardown. i4-head's default arguments
-# are --peers. Commands for the script: key, tree, shot, run (an app in i4d),
-# and anything of sh. Logs and pictures: build/tmp/headless/.
+# are --peers; with -n, --peers tcp:..., as if i4d were on another machine.
+# Commands for the script: key, mouse, tree, shot, run (an app in i4d), attach
+# (another i4-head like the first), and anything of sh. Logs and pictures:
+# build/tmp/headless/.
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
-bin=$root/build/debug secs=20 renderer=pixman
+bin=$root/build/debug secs=20 renderer=pixman across=
 while [ $# -gt 0 ]; do
     case "$1" in
         -b) bin=$root/build/$2; shift 2 ;;
         -d) bin=$2; shift 2 ;;
         -s) secs=$2; shift 2 ;;
         -r) renderer=$2; shift 2 ;;
+        -n) across=tcp:127.0.0.1:$((20000 + $$ % 20000)); shift ;;
         --) shift; break ;;
         *) echo "headless: what is $1?" >&2; exit 2 ;;
     esac
@@ -73,12 +76,19 @@ screen=$(cd "$dir" && ls | grep '^wayland-[0-9]*$' | head -1)
 # Its apps are given a home of their own too: what is typed here must not end
 # up in anybody's shell history.
 mkdir "$dir/home"
-start i4d env HOME="$dir/home" SHELL=/bin/sh "$bin/i4d" --socket wayland-i4 --link "$dir/i4-link"
+export I4_KEY="$dir/key"
+start i4d env HOME="$dir/home" SHELL=/bin/sh TERMINAL=foot "$bin/i4d" --socket wayland-i4 --link "$dir/i4-link" --key "$I4_KEY" \
+    ${across:+--peers-remote "$across"}
 until_ok test -S "$dir/i4-peers.wayland-i4" || { echo "headless: i4d did not start"; cat "$out/i4d.log"; exit 1; }
 [ "$*" != --link ] || set -- --link "$dir/i4-link"
-[ $# -gt 0 ] || set -- --peers
-start head env WAYLAND_DISPLAY="$screen" TERMINAL=foot I4_HEAD_TRACE=1 "$bin/i4-head" "$@"
-head=${pids##* }
+[ $# -gt 0 ] || set -- --peers $across
+[ -z "$across" ] || [ "$*" != --desktop ] || set -- --desktop --peers "$across"
+head_args=$*
+attach() {
+    start head env WAYLAND_DISPLAY="$screen" TERMINAL=foot I4_HEAD_TRACE=1 I4_HEAD_VERIFY=1 "$bin/i4-head" $head_args
+    head=${pids##* }
+}
+attach
 window() { swaymsg -t get_tree | grep -q '"app_id": "mayag"'; }
 until_ok window || { echo "headless: i4-head has no window"; swaymsg -t get_tree >"$out/sway.tree"; cat "$out/head.log"; exit 1; }
 
@@ -88,6 +98,11 @@ start keyboard env WAYLAND_DISPLAY="$screen" wtype -s $((secs * 1000))
 plugged() { swaymsg -t get_inputs | grep -q '"type": "keyboard"'; }
 until_ok plugged || { echo "headless: no keyboard"; exit 1; }
 key() { WAYLAND_DISPLAY="$screen" timeout 5 wtype "$@"; }
+# And a mouse: mouse move 100 20, mouse down, mouse up, mouse click right.
+mkfifo "$dir/mouse"
+exec 3<>"$dir/mouse"
+start pointer env WAYLAND_DISPLAY="$screen" sh -c 'exec python3 "$1" 1280 800 <"$2"' - "$root/tools/pointer.py" "$dir/mouse"
+mouse() { echo "$*" >&3; }
 shot() {  # once two in a row are the same (2 s at most)
     i=0
     while [ $i -lt 20 ]; do

@@ -20,13 +20,17 @@ tree '^.1. H.foot. V.foot foot..'
 # less the borders.
 key "stty size >$dir/typed" -k Return
 says "typing reaches the focused window" test -s "$dir/typed"
+shot before >/dev/null
+key "seq 1 9" -k Return
+redrawn() { shot after && ! cmp -s "$out/before.png" "$out/after.png"; }
+says "and what it answers is on the screen" redrawn
 key "exit" -k Return
 tree '^.1. H.V.foot foot...'
 
 # Another i4-head goes on from the tree this one leaves.
 pkill -KILL -P "$head" i4-head
 says "the first head is gone" sh -c "! pgrep -P $head i4-head"
-start head env WAYLAND_DISPLAY="$screen" TERMINAL=foot "$bin/i4-head" --peers
+attach
 says "another is there" window
 tree 'V.foot foot..'
 key -M alt k -m alt

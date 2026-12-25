@@ -125,6 +125,8 @@ std::optional<Reassembly::Frame> Reassembly::add(std::span<const std::byte> frag
 
 std::optional<Reassembly::Frame> Reassembly::try_complete(Partial& p) {
     const auto& h = p.h;
+    // A parity fragment stands for at most one of data.
+    if (p.pieces.size() < h.data_count) return std::nullopt;
     // Rebuild what parity can: one missing data fragment per group. Groups
     // are interleaved (see fragment()): group g is g, g + groups, ...
     const std::uint32_t groups = (h.data_count + h.group - 1u) / h.group;

@@ -52,6 +52,8 @@ private:
 [[nodiscard]] bool builtin_manages(const Session::Model& m);
 /// After the desk changed: tell clients, presenters and managers what is new.
 void publish(Turn& t);
+/// Every open menu goes, but those of `window`.
+void dismiss(Turn& t, std::optional<wm::WindowId> window);
 /// After the State changed: the desk's output is the State's, and its
 /// windows go where the built-in manager says, if it is the one that manages.
 void sync(Turn& t);

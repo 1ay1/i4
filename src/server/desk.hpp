@@ -52,6 +52,31 @@ struct Desk {
     };
 
     std::map<wm::WindowId, Window> windows;
+
+    /// A menu or the like. It is over every window, and its own window's
+    /// manager never hears of it. Later ones are above earlier ones.
+    struct Popup {
+        wm::WindowId parent;
+        /// Its parent's geometry starts here in its parent; and it is there
+        /// in that.
+        Point<space::Desktop> within{};
+        Rect<space::Desktop> rect{};
+        /// What it drew, and how much of its left and top is shadow. Size 0:
+        /// nothing yet.
+        Size<space::Desktop> drew{};
+        Point<space::Desktop> inset{};
+        bool grab = false;
+        bool dismissed = false;
+    };
+    std::map<wm::WindowId, Popup> popups;
+    /// The window it is, or is a popup of.
+    [[nodiscard]] std::optional<wm::WindowId> window_of(wm::WindowId any) const;
+    /// Where its pixels start.
+    [[nodiscard]] Point<space::Desktop> origin(wm::WindowId any) const;
+    [[nodiscard]] bool visible(wm::WindowId popup) const;
+    /// Who is typed to: the focused window, or the menu it has open.
+    [[nodiscard]] std::optional<wm::WindowId> typing() const;
+
     /// The window its manager gave the keyboard.
     std::optional<wm::WindowId> focus;
     wm::OutputInfo output;
@@ -68,8 +93,9 @@ struct Desk {
     bool apply(const Saying& s);
 
     /// The display list: what is shown, lowest first, then what is hidden.
+    /// (Not hidden popups: they are nowhere.)
     [[nodiscard]] std::vector<fx::Node> scene() const;
-    /// The topmost shown window at a point, and the point in it.
+    /// The topmost shown window or popup at a point, and the point in it.
     [[nodiscard]] fx::PointerAt hit(Point<space::Desktop> at) const;
 
 private:

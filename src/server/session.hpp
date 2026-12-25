@@ -100,6 +100,8 @@ struct Session {
         std::vector<fx::Node> scene;
         std::map<wm::WindowId, std::uint64_t> generation;
         std::optional<wm::WindowId> keyboard;
+        /// Who clients were last told is typed to (Desk::typing).
+        std::optional<wm::WindowId> typing;
         std::optional<wm::WindowId> pointer;
         /// Where the pointer last was (desktop px): a window that appears
         /// under, or moves away from, a still pointer gets enter/leave.
@@ -159,7 +161,7 @@ struct Session {
     using Cmd = jaal::Cmd<Msg, do_configure, do_close, do_keyboard_focus, do_pointer_at, do_key, do_button, do_send,
                           do_share, do_frames_done, do_release, do_formats, do_drop, do_spawn, do_keyboard,
                           do_modifiers, do_scroll, do_apps, do_notice, do_told, do_scene, do_inform, do_hold,
-                          do_read_keymap, do_cursor, do_warp, do_capabilities>;
+                          do_read_keymap, do_cursor, do_warp, do_capabilities, do_place_popup, do_dismiss>;
 
     /// Scan the .desktop files off the loop; they arrive as ev::AppsFound.
     static Cmd init(Model& m);
@@ -189,6 +191,7 @@ struct Session {
     static Cmd update(Model& m, ev::KeysymsKnown e);
     static Cmd update(Model& m, ev::HeldLong e);
     static Cmd update(Model& m, ev::UnsettledLong e);
+    static Cmd update(Model& m, ev::PopupAsked e);
 
     // The host's events are the program's messages, one for one.
     template <class E>

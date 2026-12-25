@@ -44,6 +44,8 @@ struct Hints {
     std::int32_t pid = 0;
     Size<space::Desktop> min{}, max{};  // 0: no limit
     std::optional<wm::WindowId> parent = {};
+    /// i4_window_v1.decoration_hint: 0, it draws its own frame whatever it is told.
+    std::uint32_t frame = 0;
     friend bool operator==(const Hints&, const Hints&) = default;
 };
 

@@ -30,6 +30,7 @@
 #include "i4/link/protocol.hpp"
 #include "i4/wm/state.hpp"
 #include "manage.hpp"
+#include "popup.hpp"
 
 namespace i4::server {
 
@@ -60,6 +61,21 @@ struct Committed {
     std::uint64_t generation;
     Size<space::Desktop> size{};
     std::uint32_t answers = 0;
+    /// A popup's: how much of its left and top is shadow.
+    Point<space::Desktop> inset{};
+};
+/// A menu, a dropdown, a tooltip: `window` (numbered as windows are, but no
+/// manager hears of it) wants to be `at` by `parent`, a window or a popup,
+/// `within` which its geometry starts. Asked again, it moves. fx::PlacePopup
+/// answers; it is on the screen once it has drawn.
+struct PopupAsked {
+    wm::WindowId window, parent;
+    Positioner at;
+    Point<space::Desktop> within{};
+    /// It has the keyboard, and goes when somebody clicks elsewhere.
+    bool grab = false;
+    /// xdg_popup.reposition's.
+    std::optional<std::uint32_t> token = {};
 };
 /// `peer`: the connection it is on, for an input device or a presenter.
 struct HeadJoined { HeadId head; PeerId peer{}; };
@@ -97,7 +113,7 @@ struct UnsettledLong { std::uint32_t term, serial; };
 using Event = std::variant<ev::OutputReady, ev::Resized, ev::Mapped, ev::Retitled, ev::Unmapped, ev::Committed,
                            ev::HeadJoined, ev::HeadSaid, ev::HeadLeft, ev::AppsFound, ev::Launched, ev::Exited,
                            ev::CursorChanged, ev::Tell, ev::Asked, ev::ManagerJoined, ev::ManagerSaid, ev::ManagerLeft,
-                           ev::KeysymsKnown, ev::HeldLong, ev::UnsettledLong>;
+                           ev::KeysymsKnown, ev::HeldLong, ev::UnsettledLong, ev::PopupAsked>;
 
 // -- effects: program -> host ---------------------------------------------------
 //
@@ -176,11 +192,17 @@ struct Node {
     Rect<space::Desktop> rect;
     bool shown = true;
     Border border{};
+    /// A popup's: the node it belongs to.
+    std::optional<wm::WindowId> parent = {};
     friend bool operator==(const Node&, const Node&) = default;
 };
 /// Everything a presenter draws, lowest first; then what is hidden but
 /// kept sized (background tabs, other workspaces). Sent when it changes.
 struct Scene { std::vector<Node> nodes; };
+/// A popup goes here, in its parent's window geometry.
+struct PlacePopup { wm::WindowId window; Rect<space::Desktop> rect; std::optional<std::uint32_t> token; };
+/// It is to go (xdg_popup.popup_done).
+struct Dismiss { wm::WindowId window; };
 }  // namespace fx
 
 // The effect rows. Named `do_*` so they can never collide with POSIX
@@ -211,6 +233,8 @@ using do_read_keymap = jaal::pure_fx<fx::ReadKeymap, "i4d.read_keymap">;
 using do_cursor = jaal::pure_fx<fx::Cursor, "i4d.cursor">;
 using do_warp = jaal::pure_fx<fx::Warp, "i4d.warp">;
 using do_capabilities = jaal::pure_fx<fx::Capabilities, "i4d.capabilities">;
+using do_place_popup = jaal::pure_fx<fx::PlacePopup, "i4d.place_popup">;
+using do_dismiss = jaal::pure_fx<fx::Dismiss, "i4d.dismiss">;
 
 }  // namespace i4::server
 

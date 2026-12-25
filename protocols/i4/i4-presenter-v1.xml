@@ -132,6 +132,9 @@
         and whether it is hardware. The server plans around a 4:2:0
         software decoder; it does not refuse it. For the others the last
         five arguments are 0.
+
+        Said again, a video encoding is as described the last time: a
+        decoder may turn out not to be what the platform said it was.
       </description>
       <arg name="encoding" type="uint" enum="encoding"/>
       <arg name="chroma" type="uint" enum="chroma"/>

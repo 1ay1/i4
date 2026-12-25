@@ -1,6 +1,6 @@
 // src/app/conform.cpp — i4-conform: does this build keep the link's promises?
 //
-//   i4-conform --latency [--keys N] [--net local,remote,lan,wifi,mobile] [--draw-us N]
+//   i4-conform --latency [--peers] [--keys N] [--net local,remote,lan,wifi,mobile] [--draw-us N]
 //                        [--check] [--i4d PATH] [--keep]
 //   i4-conform --encode WxH [--keys N]
 //   i4-conform --control [--i4d PATH] [--keep]
@@ -267,7 +267,7 @@ std::unique_ptr<Daemon> start(const std::string& i4d, bool keep, bool local = fa
     return d;
 }
 
-int latency(int keys, const std::string& which, std::chrono::microseconds draw, bool check, const std::string& i4d, bool keep) {
+int latency(int keys, const std::string& which, std::chrono::microseconds draw, bool check, bool peers, const std::string& i4d, bool keep) {
     const auto daemon = start(i4d, keep);
     if (!daemon) return 2;
     const auto& dir = daemon->dir;
@@ -275,7 +275,7 @@ int latency(int keys, const std::string& which, std::chrono::microseconds draw, 
     const auto& remote = daemon->remote;
     const auto& key = daemon->key;
     const auto& server = daemon->server;
-    const auto port = daemon->port;
+    const auto port = peers ? static_cast<std::uint16_t>(std::stoi(daemon->peers_remote.substr(daemon->peers_remote.rfind(':') + 1))) : daemon->port;
 
     Child app;
     app.pid = ::fork();
@@ -287,26 +287,27 @@ int latency(int keys, const std::string& which, std::chrono::microseconds draw, 
     Typing typing;
     typing.keys = keys;
     const double draw_ms = static_cast<double>(draw.count()) / 1000.0;
-    std::printf("i4-conform --latency: %d keys a link, the app draws in %.2f ms\n"
+    std::printf("i4-conform --latency%s: %d keys a link, the app draws in %.2f ms\n"
                 "a key sent to the frame that answers it (ms); \"i4\" is what is left after the path and the app\n\n"
                 "%-7s %6s %6s %5s | %7s %7s %7s %7s | %7s %7s | %s\n",
-                keys, draw_ms, "link", "delay", "jitter", "loss", "p50", "p90", "p99", "max", "i4 p50", "i4 p99", "");
+                peers ? " --peers" : "", keys, draw_ms, "link", "delay", "jitter", "loss", "p50", "p90", "p99", "max", "i4 p50", "i4 p99", "");
     int failed = 0;
     for (const auto& net : kNets) {
         if (which.find(net.name) == std::string::npos) continue;
         Measured m;
         std::uint64_t datagrams = 0, dropped = 0;
         if (net.name == "local") {
-            m = measure(link, nullptr, typing);
+            m = peers ? measure(daemon->peers(false), typing) : measure(link, nullptr, typing);
         } else if (net.name == "remote") {
-            m = measure(remote, &key, typing);
+            m = peers ? measure(daemon->peers(true), typing) : measure(remote, &key, typing);
         } else {
             Netsim sim{port, net};
             if (!sim.ok()) {
                 std::fprintf(stderr, "i4-conform: cannot simulate %s: no port\n", net.name.c_str());
                 return 2;
             }
-            m = measure("tcp:127.0.0.1:" + std::to_string(sim.port()), &key, typing);
+            const auto by = "tcp:127.0.0.1:" + std::to_string(sim.port());
+            m = peers ? measure(Peers{by, &key}, typing) : measure(by, &key, typing);
             datagrams = sim.datagrams();
             dropped = sim.dropped();
         }
@@ -360,30 +361,32 @@ int latency(int keys, const std::string& which, std::chrono::microseconds draw, 
 
 }  // namespace
 
-std::unique_ptr<wl::Connection> i4::conform::dial(const Peers& peers) {
+std::unique_ptr<wl::Connection> i4::conform::dial(const Peers& peers, transport::NetworkCarrier** link) {
     if (!peers.across()) {
         wl::Error err;
         auto conn = wl::Connection::connect(err, peers.address.c_str());
         if (!conn) std::fprintf(stderr, "i4-conform: %s: %s\n", peers.address.c_str(), err.what.c_str());
         return conn;
     }
-    auto ch = transport::Channel::connect(peers.address, peers.key);
-    if (!ch) {
+    auto carrier = transport::NetworkCarrier::connect(peers.address, *peers.key);
+    if (!carrier) {
         std::fprintf(stderr, "i4-conform: %s: cannot connect\n", peers.address.c_str());
         return nullptr;
     }
-    return wl::Connection::adopt(std::make_unique<transport::ChannelCarrier>(std::move(*ch)));
+    if (link) *link = carrier->get();
+    return wl::Connection::adopt(std::move(*carrier));
 }
 
 int main(int argc, char** argv) {
     bool want_latency = false, want_control = false, want_input = false, want_presenter = false, want_manager = false, want_wm = false, want_race = false, across = false,
-         check = false, keep = false;
+         check = false, keep = false, over_peers = false;
     int keys = 200, enc_w = 0, enc_h = 0, windows = 8;
     long draw_us = 0;
     std::string which = "local,remote,lan,wifi,mobile", i4d = beside_me("i4d");
     for (int i = 1; i < argc; ++i) {
         const std::string_view a = argv[i];
         if (a == "--latency") want_latency = true;
+        else if (a == "--peers") over_peers = true;
         else if (a == "--control") want_control = true;
         else if (a == "--input") want_input = true;
         else if (a == "--presenter") want_presenter = true;
@@ -402,7 +405,7 @@ int main(int argc, char** argv) {
     }
     if (enc_w > 0 && enc_h > 0) return encode_cost(enc_w, enc_h, std::min(keys, 500));
     if (!want_latency && !want_control && !want_input && !want_presenter && !want_manager && !want_wm && !want_race) {
-        std::fprintf(stderr, "usage: i4-conform --latency [--keys N] [--net local,remote,lan,wifi,mobile] [--draw-us N] [--check] "
+        std::fprintf(stderr, "usage: i4-conform --latency [--peers] [--keys N] [--net local,remote,lan,wifi,mobile] [--draw-us N] [--check] "
                              "[--i4d PATH] [--keep]\n       i4-conform --encode WxH [--keys N]\n"
                              "       i4-conform --control [--i4d PATH] [--keep]\n       i4-conform --input [--across] [--i4d PATH] [--keep]\n"
                              "       i4-conform --presenter [--across] [--i4d PATH] [--keep]\n"
@@ -480,5 +483,5 @@ int main(int argc, char** argv) {
         if (r != 0) return r;
     }
     if (!want_latency) return 0;
-    return latency(keys, which, std::chrono::microseconds(draw_us), check, i4d, keep);
+    return latency(keys, which, std::chrono::microseconds(draw_us), check, over_peers, i4d, keep);
 }

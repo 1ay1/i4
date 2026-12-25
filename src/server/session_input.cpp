@@ -138,10 +138,14 @@ void button(Turn& t, const Said& s, const link::up::Button& b, bool match_bindin
         m.taken[which] = {*id, m.term, true};
         return fire(t, *id, fact::Press::pressed, s.time);
     }
-    if (m.pointer) {
-        t.tell_all(fact::Interacted{*m.pointer});
+    // A click in a menu is one in its window. Elsewhere, it closes the menu.
+    const auto window = m.pointer ? m.desk.window_of(*m.pointer) : std::nullopt;
+    dismiss(t, window);
+    publish(t);
+    if (window) {
+        t.tell_all(fact::Interacted{*window});
         // Click to focus, as in i3.
-        if (builtin_manages(m) && m.desk.focus != m.pointer) step(t, wm::ev::WindowActivated{*m.pointer});
+        if (builtin_manages(m) && m.desk.focus != window) step(t, wm::ev::WindowActivated{*window});
     }
     m.passed.insert(which);
     t.run(fx::Button{b.button, true});
@@ -155,7 +159,8 @@ void motion(Turn& t, const link::up::Motion& mo) {
     const bool entered = p.window && p.window != m.pointer;
     m.pointer = p.window;
     t.run(p);
-    if (entered) t.tell_all(fact::Entered{*p.window});
+    if (entered)
+        if (const auto window = m.desk.window_of(*p.window)) t.tell_all(fact::Entered{*window});
 }
 
 void route(Turn& t, const Said& s, bool match_bindings) {

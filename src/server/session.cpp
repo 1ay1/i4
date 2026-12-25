@@ -137,6 +137,8 @@ void publish(Turn& t) {
         }
     }
 
+    if (d.focus != m.keyboard) dismiss(t, d.focus);
+
     // The same as a display list, for presenters.
     if (auto scene = d.scene(); scene != m.scene) {
         m.scene = scene;
@@ -147,8 +149,11 @@ void publish(Turn& t) {
         // A window that closed took the keyboard with it: no manager's doing.
         const bool closed = m.keyboard && !d.find(*m.keyboard);
         m.keyboard = d.focus;
-        t.run(fx::KeyboardFocus{m.keyboard});
         if (closed) t.news(fact::Keyboard{m.keyboard}); else t.decided(fact::Keyboard{m.keyboard});
+    }
+    if (const auto to = d.typing(); to != m.typing) {
+        m.typing = to;
+        t.run(fx::KeyboardFocus{to});
     }
     // The pointer did not move, the windows did: whatever is under it now
     // has the pointer (a window mapped under it can be scrolled at once).
@@ -159,6 +164,15 @@ void publish(Turn& t) {
             t.run(p);
         }
     }
+}
+
+void dismiss(Turn& t, std::optional<wm::WindowId> window) {
+    auto& d = t.m.desk;
+    for (auto p = d.popups.rbegin(); p != d.popups.rend(); ++p)
+        if (p->second.grab && !p->second.dismissed && !(window && d.window_of(p->first) == window)) {
+            p->second.dismissed = true;
+            t.run(fx::Dismiss{p->first});
+        }
 }
 
 void sync(Turn& t) {
@@ -188,6 +202,19 @@ Cmd Session::update(Model& m, ev::AppsFound e) {
     Turn t{m};
     if (auto to = welcomed(m); !to.empty()) t.run(fx::Send{std::move(to), link::Down{link::down::Apps{m.apps}}});
     t.run(fx::Apps{m.apps});
+    return t.done();
+}
+
+Cmd Session::update(Model& m, ev::PopupAsked e) {
+    Turn t{m};
+    auto& p = m.desk.popups[e.window];
+    p.parent = e.parent;
+    p.within = e.within;
+    p.grab = p.grab || e.grab;
+    const auto from = m.desk.origin(e.parent) + e.within;
+    p.rect = place(e.at, {-from, m.desk.output.rect.size});
+    t.run(fx::PlacePopup{e.window, p.rect, e.token});
+    publish(t);
     return t.done();
 }
 
@@ -271,6 +298,10 @@ Cmd Session::update(Model& m, ev::Unmapped e) {
     m.generation.erase(e.window);
     if (m.pointer == e.window) m.pointer.reset();
     Turn t{m};
+    if (m.desk.popups.erase(e.window) != 0) {
+        publish(t);
+        return t.done();
+    }
     m.desk.remove(e.window);
     t.news(fact::Closed{e.window});
     drew(t, e.window);
@@ -303,6 +334,12 @@ Cmd Session::update(Model& m, ev::Committed e) {
             if (w->asked.size.empty()) publish(t);  // it is as big as it draws
         }
         drew(t, e.window);
+    } else if (const auto p = m.desk.popups.find(e.window); p != m.desk.popups.end()) {
+        if (p->second.drew != e.size || p->second.inset != e.inset) {
+            p->second.drew = e.size;
+            p->second.inset = e.inset;
+            publish(t);
+        }
     }
     return t.done();
 }

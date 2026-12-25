@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+#include "../transport/channel.hpp"
+
 namespace i4::app {
 
 /// The peers' socket to talk to: the one named, else this session's own
@@ -29,6 +31,22 @@ inline std::optional<std::string> find_peers(const char* tool, const std::string
                  runtime.c_str());
     for (const auto& f : found) std::fprintf(stderr, "  --peers %s\n", f.c_str());
     return std::nullopt;
+}
+
+/// The pairing key of a session across a network: `named` (hex, or a file),
+/// else $I4_KEY, else ~/.config/i4/remote.key. Says so when there is none.
+inline std::optional<transport::Key> find_key(const char* tool, std::string named) {
+    if (named.empty())
+        if (const char* e = std::getenv("I4_KEY"); e && *e) named = e;
+    std::optional<transport::Key> key;
+    if (!named.empty()) key = transport::parse_key(named);
+    if (!key) key = transport::load_key(named.empty() ? transport::default_key_path() : named, false);
+    if (!key)
+        std::fprintf(stderr,
+                     "%s: a network session needs its pairing key: --key HEX (i4d prints it when started for a network), "
+                     "or put it in %s\n",
+                     tool, transport::default_key_path().c_str());
+    return key;
 }
 
 }  // namespace i4::app

@@ -9,7 +9,7 @@
 //   * the session has one output, the desk every presenter and head shows:
 //     it is the one output a manager is told of, and `local` is never sent
 //   * decorations are accepted and drawn by nobody; decoration does nothing
-//     and decoration_hint is never sent (every window is told to draw none)
+//     (every window that can be is told to draw none)
 //   * hide(cold) is hide(warm), and neither slows a window down
 //   * origin is never sent (i4_control_v1.spawn ignores its output), nor
 //     asks(attention)
@@ -293,6 +293,7 @@ void Host::inform(Manager& to, const Fact& f) {
             if (was.parent != w.hints.parent) o->send<W::events::parent>(parent(w.hints.parent));
             if (was.min != w.hints.min || was.max != w.hints.max)
                 o->send<W::events::size_hints>(w.hints.min.width, w.hints.min.height, w.hints.max.width, w.hints.max.height);
+            if (was.frame != w.hints.frame) o->send<W::events::decoration_hint>(static_cast<W::decoration_hint>(w.hints.frame));
             told.info = w.info;
             told.hints = w.hints;
         },

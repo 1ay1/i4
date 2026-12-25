@@ -39,6 +39,7 @@ wm::Arrangement arranged(const Head::Model& m) {
     wm::Screen screen{};
     screen.rect = {{}, m.screen};
     for (const auto& n : m.scene.nodes) {
+        if (n.popup) continue;
         const auto b = n.border;
         const auto& r = n.rect;
         wm::Tile t{};
@@ -164,8 +165,8 @@ Cmd Head::update(Model& m, Heard h) {
         // window's texture already (zero copy) and is released when the GPU
         // has finished with it (GpuDone). Copied pixels are uploaded, and
         // the client's memory is free again at once. A frame that came over
-        // the network was released and paced by the session when it sent it:
-        // nothing goes back.
+        // the network was released by the session when it sent it; over the
+        // old link it was also paced by then, and nothing goes back.
         const bool remote = std::holds_alternative<link::down::Encoded>(c->layout) ||
                             std::holds_alternative<link::down::Video>(c->layout);
         const auto tex = texture_of(c->window);
@@ -198,7 +199,7 @@ Cmd Head::update(Model& m, Heard h) {
         } else if (!remote) {
             out.push_back(say(link::up::Released{c->window, c->generation}));
         }
-        if (!remote) out.push_back(say(link::up::Shown{c->window, c->generation}));
+        if (!remote || m.manager || options.peers) out.push_back(say(link::up::Shown{c->window, c->generation}));
         return batch(std::move(out));
     }
 
@@ -233,15 +234,18 @@ Cmd Head::update(Model& m, manager::News n) {
     if (first && ready(m)) out.push_back(report_output(m));
     if (!orders.empty()) out.push_back(order(std::move(orders)));
     const auto& known = m.manager->brain().windows;
-    if (!first) forget(m, [&](wm::WindowId w) { return std::ranges::contains(known, w.value, &manager::Window::id); }, out);
+    if (!first)
+        forget(m, [&](wm::WindowId w) { return std::ranges::contains(known, w.value, &manager::Window::id) || m.scene.has_popup(w); }, out);
     rearrange(m);
     return batch(std::move(out));
 }
 
 Cmd Head::update(Model& m, Scene s) {
-    m.scene = std::move(s);
+    const auto was = std::exchange(m.scene, std::move(s));
     if (m.manager && !m.manager->mine()) rearrange(m);
-    return {};
+    std::vector<Cmd> out;
+    forget(m, [&](wm::WindowId w) { return !was.has_popup(w) || m.scene.has_popup(w); }, out);
+    return batch(std::move(out));
 }
 
 Cmd Head::update(Model&, GpuDone d) { return say(link::up::Released{d.window, d.generation}); }
@@ -435,7 +439,7 @@ Cmd Head::update(Model& m, mayag::MouseDown e) {
     auto moved = say(link::up::Motion{m.pointer});
     auto down = say(link::up::Button{evdev(e.button), true});
     // Click to focus, here where the manager is: before the click arrives.
-    if (const auto w = under(m); w && m.manager && m.manager->mine() && m.manager->brain().focus() != w)
+    if (const auto w = under(m); w && !m.scene.popup_at(m.pointer) && m.manager && m.manager->mine() && m.manager->brain().focus() != w)
         return Cmd::batch(std::move(moved), act(m, wm::ev::WindowActivated{*w}), std::move(down));
     return Cmd::batch(std::move(moved), std::move(down));
 }
@@ -488,6 +492,13 @@ mayag::Node Head::view(const Model& m) {
     for (const auto& sc : m.arranged.screens) hud.focused_workspace = sc.workspace_name;
     hud.latency_ms = m.manager ? 0 : -1;  // a real link: the bar shows requests in flight instead
     auto frame = head::view(m.arranged, m.motion, hud, m.textures, m.shifts);
+    for (const auto& n : m.scene.nodes)
+        if (const auto t = m.textures.find(n.window); n.popup && t != m.textures.end()) {
+            using namespace mayag::dsl;
+            frame.add_child((image(t->second) | absolute(static_cast<float>(n.rect.left()), static_cast<float>(n.rect.top()) + bar_height)
+                             | size(static_cast<float>(n.rect.size.width), static_cast<float>(n.rect.size.height)))
+                                .build());
+        }
     if (m.launcher.open) frame.add_child(launcher_view(m.launcher, m.apps, m.screen));
     if (!m.notice.empty()) frame.add_child(notice_view(m.notice, m.screen));
     return frame;

@@ -136,6 +136,7 @@ Cmd Session::update(Model& m, ev::ManagerJoined e) {
     all.push_back(fact::Output{m.desk.output});
     // Lowest first, so one that takes over learns the order too.
     for (const auto& n : m.desk.scene()) {
+        if (n.parent) continue;
         const auto& w = m.desk.windows.at(n.window);
         all.push_back(fact::Window{n.window, w.info, w.hints});
         all.push_back(fact::Placed{n.window, w.placed});

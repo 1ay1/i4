@@ -205,14 +205,14 @@ public:
         std::size_t asked = 0;
         if (lost.unknown > 0) {
             if (due(asked_all_)) {
-                (void)link_.send(link::encode(link::Up{link::up::Refresh{std::nullopt}}));
+                (void)send_up(link::Up{link::up::Refresh{std::nullopt}});
                 for (const auto& [w, d] : decoders_) asked_[w] = now;
                 ++asked;
             }
         } else {
             for (auto w : lost.windows)
                 if (due(asked_[wm::WindowId{w}])) {
-                    (void)link_.send(link::encode(link::Up{link::up::Refresh{wm::WindowId{w}}}));
+                    (void)send_up(link::Up{link::up::Refresh{wm::WindowId{w}}});
                     ++asked;
                 }
         }
@@ -300,7 +300,7 @@ public:
                     pd.height = pic->height;
                     pd.rects = std::move(changes.rects);
                     pd.pixels = std::move(changes.packed);
-                    if (changes.whole || !patch_in_place) {
+                    if (changes.whole || !patches()) {
                         mayag::ImageData img;
                         img.width = pic->width;
                         img.height = pic->height;
@@ -344,14 +344,15 @@ public:
                     std::size_t rewritten = 0;
                     for (const auto& wr : written) rewritten += static_cast<std::size_t>(wr[2]) * static_cast<std::size_t>(wr[3]);
                     const bool most = rewritten * 2 > static_cast<std::size_t>(pic.width) * static_cast<std::size_t>(pic.height);
-                    if (e.keyframe || !patch_in_place || most || (pd.move && !move_in_place)) {
+                    const bool patch = patches();
+                    if (e.keyframe || !patch || most || (pd.move && !move_in_place)) {
                         mayag::ImageData img;
                         img.width = pic.width;
                         img.height = pic.height;
                         img.rgba = pic.rgba;
                         pd.whole = jaal::shared<mayag::ImageData>::make(std::move(img));
                     }
-                    if (!e.keyframe && patch_in_place && !most) {
+                    if (!e.keyframe && patch && !most) {
                         const auto pitch = static_cast<std::size_t>(pic.width) * 4;
                         for (const auto& wr : written)
                             for (int y = wr[1]; y < wr[1] + wr[3]; ++y) {
@@ -480,6 +481,9 @@ public:
             emit_(GpuReady{});
         }
         const bool want = peer_ ? peer_->wants_write() : link_.wants_write();
+        if constexpr (requires { window_.window().display_timing(); })
+            if (peer_)
+                if (const auto t = window_.window().display_timing()) peer_->refreshes(t->period);
         udp_hello();
         probe();
         if (udp_) check_losses();
@@ -657,6 +661,12 @@ private:
         requires(Window& w, const std::vector<std::array<int, 4>>& r, const std::vector<std::uint8_t>& px) {
             w.window().update_image_regions(1u, 1, 1, r, px);
         };
+    /// ... and it does now: a window that draws on the CPU (a machine with no
+    /// GPU, or one that lost it) takes only whole pictures.
+    [[nodiscard]] bool patches() {
+        if constexpr (patch_in_place) return window_.window().gpu_active();
+        else return false;
+    }
     /// The platform's window moves rows of an image on the GPU (a scroll).
     static constexpr bool move_in_place = requires(Window& w) { w.window().move_image_rows(1u, 0, 0, 1, 1, 0); };
     static constexpr bool local_gpu = requires(Window& w, mayag::Dmabuf d) {

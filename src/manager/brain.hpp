@@ -38,6 +38,9 @@ struct Output {
     std::int32_t left = 0;
 };
 
+/// What a window can ask for: i4_window_v1.ask, by its values.
+enum class Ask : std::uint8_t { fullscreen, maximize, minimize, move, resize, attention, menu };
+
 struct Window {
     std::uint32_t id = 0;
     std::string app_id{}, title{};
@@ -45,9 +48,18 @@ struct Window {
     Size<space::Desktop> drew{}, min{}, max{};
     /// It has a parent.
     bool dialog = false;
+    std::uint32_t parent = 0;
+    /// It draws its own title bar: it knows no other way, or would rather.
+    bool own_frame = true;
     bool closed = false;
     /// It asked to enter or leave fullscreen, and was not answered.
     std::optional<bool> fullscreen{};
+    /// All it asked for since the last batch.
+    struct Asked {
+        Ask what;
+        std::uint32_t value;
+    };
+    std::vector<Asked> asked{};
 
     /// What the session was last told of it. (Brain's.)
     struct Told {
@@ -76,7 +88,11 @@ namespace order {
 /// rect: in the output's own pixels.
 struct Place { std::uint32_t window, output; Rect<space::Desktop> rect; friend bool operator==(const Place&, const Place&) = default; };
 struct Show { std::uint32_t window; bool shown; friend bool operator==(const Show&, const Show&) = default; };
-struct States { std::uint32_t window; bool fullscreen; friend bool operator==(const States&, const States&) = default; };
+struct States {
+    std::uint32_t window;
+    bool fullscreen, maximized = false, resizing = false;
+    friend bool operator==(const States&, const States&) = default;
+};
 struct Border { std::uint32_t window; std::int32_t width; std::uint32_t argb; friend bool operator==(const Border&, const Border&) = default; };
 struct Raise { std::uint32_t window; friend bool operator==(const Raise&, const Raise&) = default; };
 /// 0: no window.
@@ -88,6 +104,8 @@ struct Close { std::uint32_t window; friend bool operator==(const Close&, const 
 struct Spawn { std::string command; std::uint32_t output; friend bool operator==(const Spawn&, const Spawn&) = default; };
 /// Keep this on the session; empty: drop it.
 struct Store { std::string key, value; friend bool operator==(const Store&, const Store&) = default; };
+/// What this manager does when a window asks: i4_manager_v1.capabilities.
+struct Capabilities { std::uint32_t bits; friend bool operator==(const Capabilities&, const Capabilities&) = default; };
 
 // Not the brain's, but its Manager's (manager.hpp).
 /// Manage the session; from whoever does now, if `replace`.
@@ -99,8 +117,8 @@ struct Handled { std::uint32_t asked; friend bool operator==(const Handled&, con
 struct Reply { std::uint32_t asked; std::string text; friend bool operator==(const Reply&, const Reply&) = default; };
 }  // namespace order
 using Order = std::variant<order::Place, order::Show, order::States, order::Border, order::Raise, order::Focus, order::Expect,
-                           order::Commit, order::Close, order::Spawn, order::Store, order::Claim, order::Bind, order::Handled,
-                           order::Reply>;
+                           order::Commit, order::Close, order::Spawn, order::Store, order::Capabilities, order::Claim, order::Bind,
+                           order::Handled, order::Reply>;
 using Orders = std::vector<Order>;
 
 /// The largest value a property, or an answer, can have.

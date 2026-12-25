@@ -31,11 +31,12 @@
 //   * without the encoder (no network, or no NVENC) a GPU buffer is read by
 //     nobody here: one that cannot go in place is not shown
 //   * the session has one output, whose size is the last mode any presenter
-//     gave; every presenter shows all of it. scale is recorded and ignored
+//     gave; every presenter shows all of it. Applications render at the
+//     largest scale any of them gave, to the nearest whole one
 //   * a way to take frames can be added by a later ready, never taken back
 //   * the server keeps no frame clock: an application's frame callback
 //     fires on `shown`, as with a head today, and the times are not used
-//   * nodes are windows' main surfaces only (no popup, subsurface, layer or
+//   * nodes are windows' main surfaces and popups only (no subsurface, layer or
 //     decoration nodes: title bars are not drawn), `source` and `settled`
 //     are never sent, and a border's colours are i3's defaults
 //   * resume is not honoured: token is sent, and never accepted
@@ -45,10 +46,12 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/random.h>
+#include <sys/timerfd.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <utility>
 
@@ -70,6 +73,7 @@ using Shm = wl::proto::wl_shm::format;
 
 /// Frames a presenter may leave unacknowledged before the oldest is forgotten.
 constexpr std::size_t kUnshown = 64;
+using Clock = std::chrono::steady_clock;
 /// The DRM layouts whose fourth byte is alpha.
 constexpr std::uint32_t kAr24 = 0x34325241, kAb24 = 0x34324241;
 /// A window smaller than this, either way, is not worth a video encoder
@@ -156,8 +160,8 @@ void Host::bind_presenter(srv::Client& client, std::uint32_t version, id_t id) {
             [out, &client](O::encoding e, O::chroma chroma, std::uint32_t depth, std::uint32_t w, std::uint32_t h, std::uint32_t hardware) {
                 if (e == O::encoding::buffer && client.carried()) return;
                 auto* o = out();
-                if (!o || std::ranges::find(o->encodings, code(e)) != o->encodings.end()) return;
-                o->encodings.push_back(code(e));
+                if (!o) return;
+                if (std::ranges::find(o->encodings, code(e)) == o->encodings.end()) o->encodings.push_back(code(e));
                 if (e == O::encoding::hevc && chroma == O::chroma::yuv444 && depth >= 8) o->hevc = Output::Hevc{w, h, hardware != 0};
             });
         ol->on<O::requests::format>([out](std::uint32_t fourcc, std::uint32_t hi, std::uint32_t lo) {
@@ -179,6 +183,7 @@ void Host::bind_presenter(srv::Client& client, std::uint32_t version, id_t id) {
             // reads off the GPU: applications may use what that can import.
             if (takes(O::encoding::buffer)) caps.formats = o->formats;
             else caps.video = encoder_.available();
+            o->pace.refresh(o->period());
             if (!std::exchange(o->ready, true)) {
                 o->id = next_output_++;
                 r.send<O::events::id>(o->id);
@@ -189,12 +194,14 @@ void Host::bind_presenter(srv::Client& client, std::uint32_t version, id_t id) {
                 emit(ev::HeadJoined{head, peer_of(*output.first)});
                 emit(ev::HeadSaid{head, link::up::Hello{link::protocol}});
             }
+            rescale();
             if (resized) emit(ev::Resized{size});
             emit(ev::HeadSaid{head, std::move(caps)});
         });
-        ol->on<O::requests::shown>([this, out, window_of, unready](std::uint32_t node, std::uint32_t generation, std::uint32_t,
-                                                                  std::uint32_t, std::uint32_t, std::uint32_t) {
+        ol->on<O::requests::shown>([this, out, output, window_of, unready](std::uint32_t node, std::uint32_t generation, std::uint32_t,
+                                                                          std::uint32_t, std::uint32_t, std::uint32_t) {
             if (unready()) return;
+            out()->pace.shown(node, generation, Clock::now());
             const auto w = window_of(node);
             if (!w) return;
             auto* o = out();
@@ -203,7 +210,8 @@ void Host::bind_presenter(srv::Client& client, std::uint32_t version, id_t id) {
             if (it == sent.end()) return;
             const auto content = it->second;
             sent.erase(sent.begin(), std::next(it));
-            emit(ev::HeadSaid{o->head, link::up::Shown{*w, content}});
+            // (Across a network the clock has said so: tick.)
+            if (!output.first->carried()) emit(ev::HeadSaid{o->head, link::up::Shown{*w, content}});
         });
         // Frames sent in place: the application's memory is its own again.
         // (A copy went back to it when it was sent.)
@@ -228,6 +236,8 @@ void Host::bind_presenter(srv::Client& client, std::uint32_t version, id_t id) {
                 // Whatever it had of the node, it has not now.
                 o->nodes[w].seen.reset();
                 o->nodes[w].base = Output::Told::Base::none;
+                o->nodes[w].sure = true;
+                o->pace.lost(w.value, Clock::now());
                 send_frame(output, *o, w);
             }
         });
@@ -246,7 +256,9 @@ void Host::drop_output(const Key& output) {
     if (it == presenters_.end()) return;
     const auto o = std::move(it->second);
     presenters_.erase(it);
-    if (o.ready) emit(ev::HeadLeft{o.head});
+    if (!o.ready) return;
+    rescale();
+    emit(ev::HeadLeft{o.head});
 }
 
 void Host::handle(const fx::Scene& e) {
@@ -265,7 +277,16 @@ void Host::send_scene(const Key& output, Output& o) {
         auto& told = o.nodes[n.window];
         const bool fresh = !told.announced;
         const auto id = n.window.value;
-        if (fresh) r.send<O::events::node>(id, 0u, id, O::kind::window);
+        if (fresh) {
+            // The window a popup is part of: up its line of popups.
+            auto window = n.window;
+            for (auto up = n.parent; up;) {
+                window = *up;
+                const auto it = std::ranges::find(scene_, window, &fx::Node::window);
+                up = it == scene_.end() ? std::nullopt : it->parent;
+            }
+            r.send<O::events::node>(id, n.parent ? n.parent->value : 0u, window.value, n.parent ? O::kind::popup : O::kind::window);
+        }
         if (fresh || told.node.rect != n.rect || told.order != order)
             r.send<O::events::geometry>(id, n.rect.origin.x, n.rect.origin.y, n.rect.size.width, n.rect.size.height, order);
         if (fresh || told.node.border != n.border)
@@ -348,17 +369,35 @@ void Host::buffer_gone(const Key& buffer) {
 
 void Host::accept_peer() {
     auto ch = transport::Channel::accept(peers_listener_, &options_.remote_key);
-    if (ch) (void)peers_.create_client(std::make_unique<transport::ChannelCarrier>(std::move(*ch)));
+    if (!ch) return;
+    auto carrier = std::make_unique<transport::NetworkCarrier>(std::move(*ch), peers_udp_ ? &*peers_udp_ : nullptr);
+    auto* c = carrier.get();
+    carriers_[peers_.create_client(std::move(carrier))] = c;
+}
+
+void Host::read_peers_udp() {
+    std::set<std::uint64_t> spoken;
+    for (const auto& [d, from] : peers_udp_->receive())
+        for (const auto& [client, carrier] : carriers_)
+            if (carrier->heard(d, from)) {
+                spoken.insert(client->key());
+                break;
+            }
+    // By key: what one says may end another.
+    for (const auto key : spoken) peers_.ready(key, srv::Ready::readable);
+    settle_peers();
 }
 
 void Host::settle_peers() {
     bool sent = false;
     for (auto& [output, o] : presenters_) {
         if (o.behind.empty() || output.first->wants_write()) continue;
+        if (output.first->carried() && !o.pace.open(Clock::now())) continue;
         for (auto w : std::exchange(o.behind, {})) send_frame(output, o, w);
         sent = true;
     }
     if (sent) peers_.flush_clients();
+    set_clock();
     for (const auto& c : peers_.clients()) {
         const bool want = c->wants_write();
         if (want == peers_writing_.contains(c->key())) continue;
@@ -369,16 +408,59 @@ void Host::settle_peers() {
     }
 }
 
+// Across a network an application does not wait for `shown`: that would be a
+// frame a round trip. It is let draw again a refresh of the output after it
+// last was, or at once if that has passed; and not before its frame was sent,
+// so what the path will not carry (Pace) is not drawn.
+void Host::tick() {
+    std::uint64_t ticks = 0;
+    (void)!::read(clock_.get(), &ticks, sizeof ticks);
+    clock_at_.reset();
+    const auto now = Clock::now();
+    for (auto& [output, o] : presenters_)
+        for (auto& [window, told] : o.nodes) {
+            if (!told.tick || told.tick->at > now) continue;
+            const auto due = *std::exchange(told.tick, std::nullopt);
+            // On time, whatever the timer was; but never two at once.
+            told.ticked = std::max(due.at, now - o.period());
+            emit(ev::HeadSaid{o.head, link::up::Shown{window, due.content}});
+        }
+    settle_peers();
+}
+
+void Host::set_clock() {
+    if (!clock_reg_) return;
+    std::optional<Clock::time_point> at;
+    const auto sooner = [&at](Clock::time_point t) { at = std::min(at.value_or(t), t); };
+    for (const auto& [output, o] : presenters_) {
+        if (!output.first->carried()) continue;
+        for (const auto& [window, told] : o.nodes)
+            if (told.tick) sooner(told.tick->at);
+        if (!o.behind.empty())
+            if (const auto t = o.pace.reopens()) sooner(*t);
+    }
+    if (at == clock_at_) return;
+    clock_at_ = at;
+    itimerspec when{};
+    if (at) {
+        const auto ns = std::max<std::int64_t>(1, std::chrono::nanoseconds{*at - Clock::now()}.count());
+        when.it_value = {static_cast<time_t>(ns / 1'000'000'000), static_cast<long>(ns % 1'000'000'000)};
+    }
+    (void)::timerfd_settime(clock_.get(), 0, &when, nullptr);
+}
+
 void Host::send_frame(const Key& output, Output& o, wm::WindowId window) {
     auto* s = surface(window);
     if (!s || !s->toplevel || !s->content) return;
     const auto content = s->toplevel->generation;
     auto& told = o.nodes[window];
     using Base = Output::Told::Base;
-    if (output.first->wants_write()) {
-        // Still sending an older frame. This one is skipped, not queued, and
-        // the application's memory is held for nothing older than it.
-        o.behind.insert(window);
+    const bool far = output.first->carried();
+    if (output.first->wants_write() || (far && !o.pace.open(Clock::now()))) {
+        // Still sending an older frame, or the path has its fill. This one is
+        // skipped, not queued, and the application's memory is held for
+        // nothing older than it.
+        if (std::ranges::find(o.behind, window) == o.behind.end()) o.behind.push_back(window);
         if (content > 0) told.newest = std::max(told.newest, content - 1);
         free_frames(o, window, told);
         return;
@@ -583,7 +665,8 @@ void Host::send_frame(const Key& output, Output& o, wm::WindowId window) {
     const auto generation = ++told.generation;
     told.sent[generation] = content;
     while (told.sent.size() > kUnshown) told.sent.erase(told.sent.begin());
-    output.first->together(output.second);
+    output.first->together(output.second,
+                           wl::FrameHint{window.value, any(c->flags & O::flags::alone), std::exchange(told.sure, false)});
     if (damage)
         for (const auto& d : *damage) {
             const auto x0 = std::clamp<std::int64_t>(d[0], 0, width), x1 = std::clamp<std::int64_t>(std::int64_t{d[0]} + d[2], 0, width);
@@ -605,6 +688,17 @@ void Host::send_frame(const Key& output, Output& o, wm::WindowId window) {
     told.seen = s->content_commit;
     told.base = looked && *looked ? Base::stream : c->encoding == O::encoding::tiles ? Base::shadow : Base::none;
     told.alpha = gpu_alpha;
+    if (far) {
+        const auto now = Clock::now();
+        o.pace.sent(window.value, generation, c->size, now);
+        if (const auto next = told.ticked + o.period(); next > now) {
+            told.tick = {next, content};
+        } else {
+            told.ticked = now;
+            told.tick.reset();
+            emit(ev::HeadSaid{o.head, link::up::Shown{window, content}});
+        }
+    }
     // A copy holds nothing of the application's memory.
     free_frames(o, window, told);
 }

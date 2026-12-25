@@ -138,19 +138,20 @@ void Lanes::control(std::vector<wire::word>& out, std::size_t words) {
     std::vector<std::byte> packet(1 + bytes);
     packet[0] = static_cast<std::byte>(Lane::control);
     std::memcpy(packet.data() + 1, out.data(), bytes);
-    queued_.push_back(std::move(packet));
+    queued_.push_back({std::move(packet)});
     out.erase(out.begin(), out.begin() + static_cast<std::ptrdiff_t>(words));
     sent_ += bytes;
 }
 
-void Lanes::record(std::vector<wire::word>& out, std::vector<int>& fds, std::size_t from, std::uint64_t born) {
+void Lanes::record(std::vector<wire::word>& out, std::vector<int>& fds, std::size_t from, std::uint64_t born,
+                   std::optional<FrameHint> frame) {
     // What was said before it goes before it: nothing asks for that, and on
     // a carrier that keeps order it spares the far side keeping the record.
     const std::vector<wire::word> messages(out.begin() + static_cast<std::ptrdiff_t>(from), out.end());
     out.resize(from);
     control(out, from);
     if (auto packet = pack_record(born, messages, fds))
-        queued_.push_back(std::move(*packet));
+        queued_.push_back({std::move(*packet), messages.front(), frame});
     else
         broken_ = true;  // a message that cannot be sent is not one to lose quietly
     for (const int fd : fds)
@@ -162,8 +163,8 @@ bool Lanes::flush(std::vector<wire::word>& out) {
     gathered_.reset();
     control(out, out.size());
     if (broken_) return false;
-    for (auto& packet : queued_)
-        if (!carrier_->send(std::move(packet))) broken_ = true;
+    for (auto& q : queued_)
+        if (!(q.frame ? carrier_->send_frame(std::move(q.packet), q.object, *q.frame) : carrier_->send(std::move(q.packet)))) broken_ = true;
     queued_.clear();
     return !broken_ && carrier_->flush();
 }

@@ -85,10 +85,10 @@ public:
     /// can be written.
     bool wants_write() const { return lanes_ && lanes_->carrier().wants_write(); }
     /// The events for `object` from here to its next one with a descriptor
-    /// arrive with that one, and before it.
-    void together(wire::id_t object) {
+    /// arrive with that one, and before it. `frame`: that one is a frame.
+    void together(wire::id_t object, std::optional<FrameHint> frame = {}) {
         std::lock_guard lock(out_mutex_);
-        if (lanes_) lanes_->together(out_, object);
+        if (lanes_) lanes_->together(out_, object, frame);
     }
     Display* display() const { return display_; }
     bool alive() const { return fd_ >= 0 && !disconnecting_; }

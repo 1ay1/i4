@@ -28,17 +28,32 @@
 
 namespace i4::wl {
 
+/// A record that holds a frame need not arrive: a later one replaces it.
+struct FrameHint {
+    std::uint32_t node = 0;
+    bool alone = false;  // it needs no earlier frame of the node
+    bool sure = false;   // this one must arrive all the same
+};
+
 /// Moves whole packets, in order, without waiting.
 class Carrier {
 public:
     virtual ~Carrier() = default;
-    /// What to watch for readiness.
+    /// What to watch for something to receive.
     [[nodiscard]] virtual int fd() const = 0;
+    /// What can be written when wants_write() can be satisfied.
+    [[nodiscard]] virtual int stream_fd() const { return fd(); }
     /// Queue a packet and write what can be written. false: gone.
     virtual bool send(std::vector<std::byte> packet) = 0;
+    /// The same for a blob packet with a frame for `object`: it may be sent
+    /// in a way that can lose it.
+    virtual bool send_frame(std::vector<std::byte> packet, wire::id_t /*object*/, const FrameHint&) { return send(std::move(packet)); }
     /// Write what is still queued. false: gone.
     virtual bool flush() = 0;
     [[nodiscard]] virtual bool wants_write() const = 0;
+    /// fd() also wakes when what is queued can be written, and receive()
+    /// writes it: nobody has to wait for the stream.
+    [[nodiscard]] virtual bool writes_itself() const { return false; }
     /// Every whole packet that has arrived. nullopt: gone.
     virtual std::optional<std::vector<std::vector<std::byte>>> receive() = 0;
 };
@@ -81,8 +96,11 @@ public:
         return sent_ + out.size() * sizeof(wire::word);
     }
     /// The messages for `object` from here to its next one with a
-    /// descriptor travel in that one's record, before it.
-    void together(const std::vector<wire::word>& out, wire::id_t object) { gathered_ = Gathered{object, out.size()}; }
+    /// descriptor travel in that one's record, before it. `frame`: that
+    /// record is one.
+    void together(const std::vector<wire::word>& out, wire::id_t object, std::optional<FrameHint> frame = {}) {
+        gathered_ = Gathered{object, out.size(), frame};
+    }
     /// The message at `header` is whole. `born` is asked for only if needed.
     template <class Born>
     void ended(std::vector<wire::word>& out, std::vector<int>& fds, std::size_t header, Born born) {
@@ -90,7 +108,7 @@ public:
         const bool joins = gathered_ && gathered_->object == object;
         if (!joins) gathered_.reset();
         if (fds.empty()) return;
-        record(out, fds, joins ? gathered_->from : header, born(object));
+        record(out, fds, joins ? gathered_->from : header, born(object), joins ? gathered_->frame : std::nullopt);
         gathered_.reset();
     }
     /// Everything so far, to the carrier. false: it is gone.
@@ -109,13 +127,20 @@ private:
     struct Gathered {
         wire::id_t object;
         std::size_t from;  // index in `out`
+        std::optional<FrameHint> frame;
     };
-    void record(std::vector<wire::word>& out, std::vector<int>& fds, std::size_t from, std::uint64_t born);
+    struct Queued {
+        std::vector<std::byte> packet;
+        wire::id_t object = 0;
+        std::optional<FrameHint> frame = {};
+    };
+    void record(std::vector<wire::word>& out, std::vector<int>& fds, std::size_t from, std::uint64_t born,
+                std::optional<FrameHint> frame);
     void control(std::vector<wire::word>& out, std::size_t words);
 
     std::unique_ptr<Carrier> carrier_;
     std::uint64_t sent_ = 0;  // control bytes that have left `out`
-    std::vector<std::vector<std::byte>> queued_;
+    std::vector<Queued> queued_;
     std::optional<Gathered> gathered_;
     bool broken_ = false;
 };

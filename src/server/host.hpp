@@ -15,9 +15,11 @@
 //     lacks, or a request sent from the server, does not compile
 //
 // Accepted but not yet composited (each is protocol i4::wl already speaks):
-// subsurface and popup content, clipboard, layer-shell, dmabuf.
+// subsurface content, clipboard, layer-shell, dmabuf.
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -37,12 +39,14 @@
 #include <i4/wl/server/display.hpp>
 #include <jaal/jaal.hpp>
 
+#include "../transport/carrier.hpp"
 #include "../transport/channel.hpp"
 #include "../transport/datagram.hpp"
 #include "../remote/tiles.hpp"
 #include "damage.hpp"
 #include "keyboard.hpp"
 #include "encoder.hpp"
+#include "pace.hpp"
 #include "syncobj.hpp"
 #include "vocab.hpp"
 
@@ -141,7 +145,16 @@ struct Mapped {
 }  // namespace life
 using Life = std::variant<life::Unmapped, life::Mapped>;
 
+/// What a surface that is a menu or the like is, beside its Toplevel.
+struct Popup {
+    id_t parent = 0;  // a wl_surface
+    Positioner at;
+    bool grab = false;
+};
+
+/// A window; or a popup, which has frames as one does, and no more of this.
 struct Toplevel {
+    std::optional<Popup> popup;
     id_t xdg_surface = 0;
     id_t xdg_toplevel = 0;
     std::uint32_t version = 1;
@@ -174,6 +187,9 @@ struct Surface {
     Pending pending;
     Current current;
     std::optional<Toplevel> toplevel;
+    id_t xdg_surface = 0;
+    /// Where in it the window is, without its shadow (set_window_geometry).
+    std::optional<Rect<space::Desktop>> geometry, pending_geometry;
     /// Frame callbacks owed, by the content generation that satisfies them.
     std::multimap<std::uint64_t, id_t> owed;
     /// It has a wp_linux_drm_syncobj_surface_v1: every buffer it commits
@@ -295,6 +311,8 @@ public:
     void handle(const fx::Cursor& e);
     void handle(const fx::Warp& e);
     void handle(const fx::Capabilities& e);
+    void handle(const fx::PlacePopup& e);
+    void handle(const fx::Dismiss& e);
 
 private:
     /// A protocol object, as (client, object id).
@@ -453,14 +471,30 @@ private:
             Encoder::StreamPtr stream;
             /// Alpha meant something in the last frame off the GPU.
             bool alpha = false;
+            /// It asked for the next frame: that one is not to be lost.
+            bool sure = false;
+            /// Across a network the server has the frame clock: when the
+            /// application was last let draw again, and the content it will
+            /// be for next, when.
+            std::chrono::steady_clock::time_point ticked{};
+            struct Tick {
+                std::chrono::steady_clock::time_point at;
+                std::uint64_t content;
+            };
+            std::optional<Tick> tick;
         };
         std::map<wm::WindowId, Told> nodes;
         /// Application buffers described to it (the buffer encoding), each
         /// by its i4_buffer_v1.
         std::map<Key, id_t> buffers;
         /// Windows with a frame it was not sent, its link being full: each
-        /// one's newest goes once there is room.
-        std::set<wm::WindowId> behind;
+        /// one's newest goes once there is room, the longest kept first.
+        std::vector<wm::WindowId> behind;
+        /// What may be on its way to it, across a network.
+        Pace pace;
+        [[nodiscard]] std::chrono::nanoseconds period() const {
+            return std::chrono::nanoseconds{1'000'000'000'000 / std::clamp<std::int64_t>(refresh, 1'000, 1'000'000)};
+        }
     };
     std::map<Key, Output> presenters_;
     std::uint32_t next_output_ = 1;
@@ -599,6 +633,17 @@ private:
     std::optional<Registration> remote_listener_reg_;
     transport::Fd peers_listener_;
     std::optional<Registration> peers_listener_reg_;
+    /// Their datagram lane, on the same port; and those who may use it.
+    std::optional<transport::DatagramSocket> peers_udp_;
+    std::optional<Registration> peers_udp_reg_;
+    std::map<srv::Client*, transport::NetworkCarrier*> carriers_;
+    void read_peers_udp();
+    /// Wakes for the next tick of a far output, or for its brake.
+    transport::Fd clock_;
+    std::optional<Registration> clock_reg_;
+    std::optional<std::chrono::steady_clock::time_point> clock_at_;
+    void tick();
+    void set_clock();
     /// Frames to remote heads, by datagram (the same port as --remote, UDP).
     std::optional<transport::DatagramSocket> udp_;
     std::optional<Registration> udp_reg_;
@@ -625,6 +670,9 @@ private:
     /// wl_regions: the rectangles added. One that had any subtracted holds
     /// none (it is only asked whether it is a whole surface).
     std::map<Key, std::vector<remote::Rect>> regions_;
+    std::map<Key, Positioner> positioners_;
+    /// Ask the session where popup `s` goes. false: its parent is not there.
+    bool ask_popup(Surface& s, std::optional<std::uint32_t> token = std::nullopt);
 
     // linux-dmabuf: what the heads can sample in place, as the format table
     // the protocol shares by fd (16 bytes per entry: u32 fourcc, u32 pad,
