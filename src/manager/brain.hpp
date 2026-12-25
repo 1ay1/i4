@@ -4,11 +4,11 @@
 //   facts (outputs, windows, properties)  --update()-->  orders
 //   a chord, a command                    --act()----->  orders
 //
-// Whoever hears the session writes what it hears into `outputs`, `windows`
-// and `properties`, and says update() when the batch ends. What comes back is
-// what to tell the session, in order, as values: i3.cpp sends them as
-// i4_manager_v1 requests. No I/O and no clock, so a head can hold one in its
-// model and draw what it decided in the frame of the keypress.
+// What the session says is written into `outputs`, `windows` and `properties`
+// (note()), and update() ends the batch. What comes back is what to tell the
+// session, in order, as values: wire.cpp sends them as i4_manager_v1
+// requests. No I/O and no clock, so a head can hold one in its model
+// (manager.hpp) and draw what it decided in the frame of the keypress.
 
 #include <cstdint>
 #include <map>
@@ -20,6 +20,7 @@
 
 #include "i4/base/geom.hpp"
 #include "i4/wm/apply.hpp"
+#include "i4/wm/bindings.hpp"
 #include "i4/wm/state.hpp"
 
 namespace i4::manager {
@@ -61,6 +62,14 @@ struct Window {
 
 using Properties = std::map<std::string, std::string, std::less<>>;
 
+/// What is new since the last batch: whole records of what changed (closed
+/// and removed ones too, for the last time), and properties, empty ones gone.
+struct Facts {
+    std::vector<Output> outputs{};
+    std::vector<Window> windows{};
+    Properties properties{};
+};
+
 // -- what to tell the session ---------------------------------------------------------
 
 namespace order {
@@ -79,9 +88,19 @@ struct Close { std::uint32_t window; friend bool operator==(const Close&, const 
 struct Spawn { std::string command; std::uint32_t output; friend bool operator==(const Spawn&, const Spawn&) = default; };
 /// Keep this on the session; empty: drop it.
 struct Store { std::string key, value; friend bool operator==(const Store&, const Store&) = default; };
+
+// Not the brain's, but its Manager's (manager.hpp).
+/// Manage the session; from whoever does now, if `replace`.
+struct Claim { bool replace; friend bool operator==(const Claim&, const Claim&) = default; };
+/// This chord is binding `id`, wherever it is typed.
+struct Bind { std::uint32_t id; wm::Chord chord; friend bool operator==(const Bind&, const Bind&) = default; };
+/// Done with a binding: input goes on.
+struct Handled { std::uint32_t asked; friend bool operator==(const Handled&, const Handled&) = default; };
+struct Reply { std::uint32_t asked; std::string text; friend bool operator==(const Reply&, const Reply&) = default; };
 }  // namespace order
 using Order = std::variant<order::Place, order::Show, order::States, order::Border, order::Raise, order::Focus, order::Expect,
-                           order::Commit, order::Close, order::Spawn, order::Store>;
+                           order::Commit, order::Close, order::Spawn, order::Store, order::Claim, order::Bind, order::Handled,
+                           order::Reply>;
 using Orders = std::vector<Order>;
 
 /// The largest value a property, or an answer, can have.
@@ -99,6 +118,8 @@ public:
 
     [[nodiscard]] Window* window(std::uint32_t id);
     [[nodiscard]] Output* output(std::uint32_t id);
+    /// Write these down; nothing is done about them yet.
+    void note(Facts facts);
 
     /// The session is ours now: go on from the tree the last manager left on
     /// it, or start one. Always ends in a commit.

@@ -60,7 +60,7 @@ add_library(i4::link ALIAS i4_link)
 
 # -- manager: i3 as a peer. The brain is pure, so a head on any platform can
 # hold it; the wire half (i4_manager) is with the session's tools below.
-add_library(i4_brain STATIC src/manager/brain.cpp)
+add_library(i4_brain STATIC src/manager/brain.cpp src/manager/manager.cpp)
 target_link_libraries(i4_brain PUBLIC i4::link PRIVATE i4_warnings)
 
 # -- third party ------------------------------------------------------------------
@@ -143,7 +143,7 @@ if(I4_WITH_SESSION)
     target_link_libraries(i4-watch PRIVATE i4_transport i4::wl_client i4_warnings)
 
     # -- manager: i3 as a peer, alone (i4-wm) or inside a head --------------------
-    add_library(i4_manager STATIC src/manager/i3.cpp)
+    add_library(i4_manager STATIC src/manager/wire.cpp)
     target_link_libraries(i4_manager PUBLIC i4_brain i4::wl_client PRIVATE i4_warnings)
 
     add_executable(i4-wm src/app/wm.cpp)
@@ -161,7 +161,13 @@ if(I4_WITH_HEAD)
     target_link_libraries(i4-preview PRIVATE i4_head i4_warnings)
 
     add_executable(i4-head src/app/head.cpp src/head/head.cpp)
-    target_link_libraries(i4-head PRIVATE i4_head i4_transport i4_remote i4_warnings)
+    target_link_libraries(i4-head PRIVATE i4_head i4_brain i4_transport i4_remote i4_warnings)
+    # Over the four roles, to a session on this machine.
+    if(TARGET i4_manager)
+        target_sources(i4-head PRIVATE src/head/peer.cpp)
+        target_compile_definitions(i4-head PRIVATE I4_HEAD_PEERS)
+        target_link_libraries(i4-head PRIVATE i4_manager)
+    endif()
     if(APPLE)
         target_link_libraries(i4-head PRIVATE "-framework CoreGraphics" "-framework CoreFoundation")
     endif()

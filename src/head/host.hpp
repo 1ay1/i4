@@ -22,6 +22,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -35,6 +36,7 @@
 #include "../remote/tiles.hpp"
 #include "../remote/video.hpp"
 #include "head.hpp"
+#include "peer.hpp"
 #include "pixels.hpp"
 
 namespace i4::head {
@@ -47,6 +49,8 @@ public:
 
     Host(W& window, mayag::AppConfig cfg, transport::Channel link)
         : window_(window, std::move(cfg)), link_(std::move(link)), native_(window) {}
+    Host(W& window, mayag::AppConfig cfg, std::unique_ptr<Peer> peer)
+        : window_(window, std::move(cfg)), peer_(std::move(peer)), native_(window) {}
     Host(const Host&) = delete;
     Host& operator=(const Host&) = delete;
     ~Host() {
@@ -80,7 +84,8 @@ public:
         emit_ = [&cx](Events e) { (void)cx.emit(e); };
         tap();
         window_.attach(narrow_);
-        if (auto r = cx.watch(link_.fd(), jaal::interest::read, kLink)) reg_.emplace(std::move(*r));
+        if (auto r = cx.watch(peer_ ? peer_->fd() : link_.fd(), jaal::interest::read, kLink)) reg_.emplace(std::move(*r));
+        if (peer_) hear_peer();  // what it said while it was being bound
         if (udp_)
             if (auto r = cx.watch(udp_->fd(), jaal::interest::read, kUdp)) udp_reg_.emplace(std::move(*r));
         udp_hello();
@@ -106,15 +111,32 @@ public:
             window_.on_ready(narrow_, r);
             return;
         }
-        if (r.writable) (void)link_.flush();
+        if (r.writable) peer_ ? peer_->flush() : void(link_.flush());
         if (!(r.readable || r.hangup || r.error)) return;
+        if (peer_) return hear_peer();
         auto packets = link_.receive();
-        if (!packets) {
-            emit_(Lost{});
-            reg_.reset();
-            return;
-        }
+        if (!packets) return lost();
         for (auto& p : *packets) heard(p);
+        flush_gpu_done();
+    }
+
+    void lost() {
+        emit_(Lost{});
+        reg_.reset();
+    }
+
+    void hear_peer() {
+        auto said = peer_->receive();
+        if (!said) return lost();
+        for (auto& x : *said) {
+            if (auto* p = std::get_if<Peer::Message>(&x)) {
+                heard(Heard{std::move(p->message)}, p->fds ? std::span<const transport::Fd>{*p->fds} : std::span<const transport::Fd>{});
+            } else if (auto* n = std::get_if<manager::News>(&x)) {
+                emit_(std::move(*n));
+            } else {
+                emit_(std::move(std::get<Scene>(x)));
+            }
+        }
         flush_gpu_done();
     }
 
@@ -216,10 +238,11 @@ public:
     }
 
     void heard(transport::Packet& p) {
+        if (auto d = link::decode<link::Down>(p.bytes)) heard(Heard{std::move(*d)}, p.fds);
+    }
+
+    void heard(Heard h, std::span<const transport::Fd> fds) {
         {
-            auto d = link::decode<link::Down>(p.bytes);
-            if (!d) return;
-            Heard h{std::move(*d), std::nullopt, 0};
             const auto* c = std::get_if<link::down::Content>(&h.message);
             // Datagrams may arrive late: an older frame of a window never
             // replaces a newer one. But a dropped delta's tiles are gone (the
@@ -349,12 +372,12 @@ public:
                     std::fprintf(stderr, "i4-head: remote frame %dx%d  %zu tiles  %zu bytes  %.3f ms\n", c->size.width,
                                  c->size.height, e.tiles.size(), e.data.size(),
                                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-            } else if (c && !p.fds.empty()) {
+            } else if (c && !fds.empty()) {
                 const auto t0 = std::chrono::steady_clock::now();
                 if (const auto* dl = std::get_if<link::down::DmabufLayout>(&c->layout))
-                    h.texture = import(*c, *dl, p.fds);
+                    h.texture = import(*c, *dl, fds);
                 else
-                    h.pixels = frame(*c, std::get<link::down::ShmLayout>(c->layout), p.fds.front());
+                    h.pixels = frame(*c, std::get<link::down::ShmLayout>(c->layout), fds.front());
                 if (trace_) {
                     const auto t1 = std::chrono::steady_clock::now();
                     auto ms = [](auto dt) { return std::chrono::duration<double, std::milli>(dt).count(); };
@@ -456,7 +479,7 @@ public:
             gpu_announced_ = true;
             emit_(GpuReady{});
         }
-        const bool want = link_.wants_write();
+        const bool want = peer_ ? peer_->wants_write() : link_.wants_write();
         udp_hello();
         probe();
         if (udp_) check_losses();
@@ -507,6 +530,12 @@ public:
         return window_.handle(e);
     }
     void handle(const Forget& f) { forget(f.window); }
+    void handle(const Order& o) {
+        if (peer_) peer_->carry_out(o.orders);
+    }
+    void handle(const Resize& r) {
+        if (peer_) peer_->resize(r.size);
+    }
     void handle(const ShowCursor& c) {
         if constexpr (requires { native_.set_cursor_shape_raw(1u); }) {
             std::visit(
@@ -546,6 +575,7 @@ public:
     /// TCP retransmission) and on the link (reliable, ordered: the session
     /// applies whichever copy is first). Everything else: the link.
     std::uint64_t send_up(const link::Up& m) {
+        if (peer_) return peer_->send(m);
         std::optional<link::up::Sequenced> s;
         std::visit(
             [&]<class T>(const T& x) {
@@ -745,7 +775,7 @@ private:
     /// again once the frames already submitted (which may sample it) have
     /// finished on the GPU: after_gpu -> GpuDone -> up::Released.
     std::uint32_t import(const link::down::Content& c, const link::down::DmabufLayout& l,
-                         const std::vector<transport::Fd>& fds) {
+                         std::span<const transport::Fd> fds) {
         if constexpr (!local_gpu) {
             (void)c, (void)l, (void)fds;
             return 0;
@@ -815,6 +845,7 @@ private:
 
     Window window_;
     transport::Channel link_;
+    std::unique_ptr<Peer> peer_;  // instead of link_, over the four roles
     std::optional<transport::DatagramSocket> udp_;
     std::optional<transport::DatagramSession> udp_session_;
     std::optional<jaal::platform::native_reactor::registration> udp_reg_;

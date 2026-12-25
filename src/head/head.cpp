@@ -29,20 +29,69 @@ using Cmd = Head::Cmd;
 
 Cmd say(link::Up u) { return Say{std::move(u)}; }
 
-/// Run the launcher's selection: `exec`, predicted, as a binding would.
+Cmd batch(std::vector<Cmd> out) { return out.empty() ? Cmd::none() : Cmd::batch(std::move(out)); }
+
+/// The session has said what there is.
+bool ready(const Head::Model& m) { return m.manager ? m.manager->attached() : m.replica.ready(); }
+
+/// The scene as an arrangement: what another's manager lets a head know.
+wm::Arrangement arranged(const Head::Model& m) {
+    wm::Screen screen{};
+    screen.rect = {{}, m.screen};
+    for (const auto& n : m.scene.nodes) {
+        const auto b = n.border;
+        const auto& r = n.rect;
+        wm::Tile t{};
+        t.window = n.window;
+        t.frame = {{r.origin.x - b, r.origin.y - b}, {r.size.width + 2 * b, r.size.height + 2 * b}};
+        t.content = r;
+        t.focused = n.argb == wm::kFocusedColour;
+        const auto& known = m.manager->brain().windows;
+        if (const auto w = std::ranges::find(known, n.window.value, &manager::Window::id); w != known.end())
+            t.label = w->title.empty() ? w->app_id : w->title;
+        screen.tiles.push_back(std::move(t));
+    }
+    wm::Arrangement a{};
+    a.screens.push_back(std::move(screen));
+    return a;
+}
+
+void rearrange(Head::Model& m) {
+    m.arranged = !m.manager          ? wm::arrange(m.replica.shown())
+                 : m.manager->mine() ? wm::arrange(m.manager->brain().state())
+                                     : arranged(m);
+    m.motion.retarget(m.arranged);
+}
+
+Cmd order(manager::Orders orders) { return orders.empty() ? Cmd{} : Cmd{Order{std::move(orders)}}; }
+
+/// Do this, now: the frame of the keypress shows it.
+Cmd act(Head::Model& m, wm::Event event) {
+    auto cmd = m.manager ? order(m.manager->act(std::move(event))) : say(m.replica.act(std::move(event)));
+    rearrange(m);
+    return cmd;
+}
+
+/// Run the launcher's selection: `exec`, as a binding would.
 Cmd launch(Head::Model& m) {
     const auto pick = m.launcher.choice();
     m.launcher.hide();
-    if (!pick || !m.replica.ready()) return {};
-    auto req = m.replica.act(wm::ev::Run{wm::Script{wm::cmd::Exec{command(m.apps[*pick], m.terminal)}}});
-    return say(std::move(req));
+    if (!pick || !ready(m)) return {};
+    return act(m, wm::ev::Run{wm::Script{wm::cmd::Exec{command(m.apps[*pick], m.terminal)}}});
 }
 
-Cmd batch(std::vector<Cmd> out) { return out.empty() ? Cmd::none() : Cmd::batch(std::move(out)); }
-
-void rearrange(Head::Model& m) {
-    m.arranged = wm::arrange(m.replica.shown());
-    m.motion.retarget(m.arranged);
+/// Free the textures of windows that are gone.
+template <class F>
+void forget(Head::Model& m, F exists, std::vector<Cmd>& out) {
+    for (auto it = m.textures.begin(); it != m.textures.end();) {
+        if (exists(it->first)) {
+            ++it;
+            continue;
+        }
+        out.push_back(mayag::ReleaseImage{texture_of(it->first)});  // its copied frames
+        out.push_back(Forget{it->first});                           // its imported buffers
+        it = m.textures.erase(it);
+    }
 }
 
 Point<space::Desktop> desktop(mayag::Vec2 p) {
@@ -52,6 +101,9 @@ Point<space::Desktop> desktop(mayag::Vec2 p) {
 /// The session should lay out for this screen: a predicted event like any
 /// other, so the tiles move in this frame, not after a round trip.
 Cmd report_output(Head::Model& m) {
+    if (m.manager)
+        return ready(m) ? Cmd{Resize{{std::max(1, m.screen.width), std::max(1, m.screen.height - static_cast<std::int32_t>(bar_height))}}}
+                        : Cmd{};
     if (!m.replica.ready()) return {};
     const auto h = std::max(1, m.screen.height - static_cast<std::int32_t>(bar_height));
     const auto& outs = m.replica.shown().outputs;
@@ -94,6 +146,10 @@ Cmd Head::init(Model& m) {
     m.mod = options.mod;
     m.terminal = options.terminal;
     m.bindings = wm::default_bindings(m.mod, options.terminal);
+    if (options.peers) {
+        m.manager.emplace(manager::Options{.bindings = m.bindings});
+        return Cmd{mayag::SetTitle{"i4"}};
+    }
     // Hello first. What this head can sample in place follows as up::Caps
     // once the GPU is up (GpuReady); until then clients get shm.
     return Cmd::batch(say(link::Replica::hello()), Cmd{mayag::SetTitle{"i4"}});
@@ -162,19 +218,30 @@ Cmd Head::update(Model& m, Heard h) {
         std::fprintf(stderr, "i4-head: the session refused this head (a different build?)\n");
         return Cmd::quit(1);
     }
-    // Windows that are gone: free their textures.
-    for (auto it = m.textures.begin(); it != m.textures.end();) {
-        if (m.replica.shown().windows.contains(it->first)) {
-            ++it;
-            continue;
-        }
-        out.push_back(mayag::ReleaseImage{texture_of(it->first)});  // its copied frames
-        out.push_back(Forget{it->first});                           // its imported buffers
-        it = m.textures.erase(it);
-    }
+    forget(m, [&](wm::WindowId w) { return m.replica.shown().windows.contains(w); }, out);
     rearrange(m);
     if (first && m.replica.ready()) out.push_back(report_output(m));
     return batch(std::move(out));
+}
+
+Cmd Head::update(Model& m, manager::News n) {
+    if (!m.manager) return {};
+    const bool first = !ready(m);
+    auto orders = m.manager->hear(std::move(n));
+    std::vector<Cmd> out;
+    // The size first: what is decided next is decided for it.
+    if (first && ready(m)) out.push_back(report_output(m));
+    if (!orders.empty()) out.push_back(order(std::move(orders)));
+    const auto& known = m.manager->brain().windows;
+    if (!first) forget(m, [&](wm::WindowId w) { return std::ranges::contains(known, w.value, &manager::Window::id); }, out);
+    rearrange(m);
+    return batch(std::move(out));
+}
+
+Cmd Head::update(Model& m, Scene s) {
+    m.scene = std::move(s);
+    if (m.manager && !m.manager->mine()) rearrange(m);
+    return {};
 }
 
 Cmd Head::update(Model&, GpuDone d) { return say(link::up::Released{d.window, d.generation}); }
@@ -243,9 +310,7 @@ Cmd command(Head::Model& m, const mayag::KeyEvent& k, bool& took) {
         if (*c == wm::Chord{m.mod | wm::Mod::shift, "e"}) return Cmd::quit(0);  // i3's exit
         if (const auto* script = wm::lookup(m.bindings, *c)) {
             m.swallow = c->key;
-            auto req = m.replica.act(wm::ev::Run{*script});
-            rearrange(m);
-            return say(std::move(req));
+            return act(m, wm::ev::Run{*script});
         }
     }
     took = false;
@@ -255,7 +320,7 @@ Cmd command(Head::Model& m, const mayag::KeyEvent& k, bool& took) {
 }  // namespace
 
 Cmd Head::update(Model& m, mayag::KeyEvent k) {
-    if (!m.replica.ready()) return {};
+    if (!ready(m)) return {};
     if (m.raw_keyboard) {
         // Presses came through KeyInput already. Only the launcher uses
         // mayag's repeat (holding Down scrolls the list); clients repeat
@@ -277,7 +342,7 @@ Cmd Head::update(Model& m, mayag::KeyEvent k) {
 
 Cmd Head::update(Model& m, KeyInput k) {
     m.raw_keyboard = true;
-    if (!m.replica.ready()) return {};
+    if (!ready(m)) return {};
     if (!k.pressed) {
         // A release goes where its press went.
         if (m.taken.erase(k.code) != 0) return {};
@@ -322,7 +387,7 @@ Cmd Head::update(Model& m, KeyboardLeft) {
 }
 
 Cmd Head::update(Model& m, ScrollInput s) {
-    if (!m.replica.ready() || m.launcher.open) return {};
+    if (!ready(m) || m.launcher.open) return {};
     // Smooth scroll: wl_fixed (1/256 px), positive is down.
     predict_scroll(m, static_cast<double>(s.scroll.dy) / 256.0);
     return say(s.scroll);
@@ -331,7 +396,7 @@ Cmd Head::update(Model& m, ScrollInput s) {
 Cmd Head::update(Model& m, mayag::ScrollEvent s) {
     // Platforms without the raw tap: mayag's coalesced pixels, sent as
     // smooth scrolling (wl_fixed; wl_pointer's positive is down/right).
-    if (m.raw_keyboard || !m.replica.ready() || m.launcher.open) return {};
+    if (m.raw_keyboard || !ready(m) || m.launcher.open) return {};
     link::up::Scroll out;
     out.dx = static_cast<std::int32_t>(-s.delta.x * 256.0f);
     out.dy = static_cast<std::int32_t>(-s.delta.y * 256.0f);
@@ -359,18 +424,24 @@ Cmd Head::update(Model& m, mayag::Clicked c) {
 }
 
 Cmd Head::update(Model& m, mayag::MouseMove e) {
-    if (!m.replica.ready() || m.launcher.open) return {};
+    if (!ready(m) || m.launcher.open) return {};
     m.pointer = desktop(e.position);
     return say(link::up::Motion{desktop(e.position)});
 }
 
 Cmd Head::update(Model& m, mayag::MouseDown e) {
-    if (!m.replica.ready() || m.launcher.open) return {};
-    return Cmd::batch(say(link::up::Motion{desktop(e.position)}), say(link::up::Button{evdev(e.button), true}));
+    if (!ready(m) || m.launcher.open) return {};
+    m.pointer = desktop(e.position);
+    auto moved = say(link::up::Motion{m.pointer});
+    auto down = say(link::up::Button{evdev(e.button), true});
+    // Click to focus, here where the manager is: before the click arrives.
+    if (const auto w = under(m); w && m.manager && m.manager->mine() && m.manager->brain().focus() != w)
+        return Cmd::batch(std::move(moved), act(m, wm::ev::WindowActivated{*w}), std::move(down));
+    return Cmd::batch(std::move(moved), std::move(down));
 }
 
 Cmd Head::update(Model& m, mayag::MouseUp e) {
-    if (!m.replica.ready()) return {};
+    if (!ready(m)) return {};
     return say(link::up::Button{evdev(e.button), false});
 }
 
@@ -407,12 +478,15 @@ mayag::Node Head::view(const Model& m) {
     hud.in_flight = m.replica.pending();
     hud.corrections = m.replica.corrections();
     hud.mod_name = m.mod == wm::Mod::super ? "Super" : "Alt";
-    if (!m.replica.ready()) hud.mod_name += "  ·  connecting...";
-    const auto& s = m.replica.shown();
-    for (const auto& [id, o] : s.outputs)
-        for (auto ws : o.workspaces) hud.workspaces.push_back(s.workspaces.at(ws).name);
+    if (!ready(m)) hud.mod_name += "  ·  connecting...";
+    const bool mine = m.manager && m.manager->mine();
+    if (mine || !m.manager) {
+        const auto& s = mine ? m.manager->brain().state() : m.replica.shown();
+        for (const auto& [id, o] : s.outputs)
+            for (auto ws : o.workspaces) hud.workspaces.push_back(s.workspaces.at(ws).name);
+    }
     for (const auto& sc : m.arranged.screens) hud.focused_workspace = sc.workspace_name;
-    hud.latency_ms = -1;  // a real link: the bar shows requests in flight instead
+    hud.latency_ms = m.manager ? 0 : -1;  // a real link: the bar shows requests in flight instead
     auto frame = head::view(m.arranged, m.motion, hud, m.textures, m.shifts);
     if (m.launcher.open) frame.add_child(launcher_view(m.launcher, m.apps, m.screen));
     if (!m.notice.empty()) frame.add_child(notice_view(m.notice, m.screen));

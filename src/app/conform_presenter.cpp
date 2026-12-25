@@ -624,16 +624,23 @@ int presenter(const std::string& display, const Peers& peers) {
     const auto* last = pf.size() >= 4 ? described(pf[3]) : nullptr;
     expect(until(both, [&] { return gone() >= 2; }) && gone() == 2 && (!last || last->gone == 0),
            "a buffer the application destroys is gone from the screen that was shown it");
+
+    // The screen changes size: a mode, and ready again.
+    direct.send<O::requests::mode>(640, 480, 120u, 60000u);
+    direct.send<O::requests::ready>();
+    expect(until(both, [&] { return placed.nodes[node].w == 636 && placed.nodes[node].h == 476; }) && placed.scenes.size() == 2,
+           "a later mode resizes the session's output, and the window on it, as arrangement 2");
     }
 
     // The window goes: so does its node, as the next arrangement.
+    const auto shown = placed.scenes.size();
     toplevel.send<xdg_toplevel::requests::destroy>();
     xdg.send<xdg_surface::requests::destroy>();
     surface.send<wl_surface::requests::destroy>();
-    expect(until(both, [&] { return !placed.removed.empty() && placed.scenes.size() >= 2; }), "a closed window's node is removed");
-    expect(placed.removed == std::vector<std::uint32_t>{node} && placed.scenes == std::vector<std::uint32_t>{1, 2} &&
-               placed.nodes.empty(),
-           "once, as arrangement 2");
+    expect(until(both, [&] { return !placed.removed.empty() && placed.scenes.size() > shown; }), "a closed window's node is removed");
+    expect(placed.removed == std::vector<std::uint32_t>{node} && placed.scenes.size() == shown + 1 &&
+               placed.scenes.back() == shown + 1 && placed.nodes.empty(),
+           "once, as the next arrangement");
     for (const auto& [id, d] : placed.buffers)
         if (d->fd >= 0) ::close(d->fd);
 

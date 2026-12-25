@@ -43,6 +43,8 @@ using LaunchId = Id<struct LaunchTag>;
 namespace ev {
 /// The session's output, as configured (until heads report theirs).
 struct OutputReady { wm::OutputInfo info; };
+/// A presenter's screen is this big: so is the session's output now.
+struct Resized { Size<space::Desktop> size; };
 /// A toplevel's first commit: the client wants to be a window.
 struct Mapped { wm::WindowId window; wm::WindowInfo info; Hints hints = {}; };
 /// Its title, app id, transient-ness or a hint changed.
@@ -92,7 +94,7 @@ struct HeldLong { std::uint32_t serial; };
 struct UnsettledLong { std::uint32_t term, serial; };
 }  // namespace ev
 
-using Event = std::variant<ev::OutputReady, ev::Mapped, ev::Retitled, ev::Unmapped, ev::Committed,
+using Event = std::variant<ev::OutputReady, ev::Resized, ev::Mapped, ev::Retitled, ev::Unmapped, ev::Committed,
                            ev::HeadJoined, ev::HeadSaid, ev::HeadLeft, ev::AppsFound, ev::Launched, ev::Exited,
                            ev::CursorChanged, ev::Tell, ev::Asked, ev::ManagerJoined, ev::ManagerSaid, ev::ManagerLeft,
                            ev::KeysymsKnown, ev::HeldLong, ev::UnsettledLong>;

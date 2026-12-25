@@ -237,6 +237,15 @@ Cmd Session::update(Model& m, ev::OutputReady e) {
     return t.done();
 }
 
+Cmd Session::update(Model& m, ev::Resized e) {
+    auto info = m.desk.output;
+    if (e.size.empty() || e.size == info.rect.size) return {};
+    info.rect.size = e.size;
+    Turn t{m};
+    step(t, wm::ev::OutputChanged{std::move(info)});
+    return t.done();
+}
+
 Cmd Session::update(Model& m, ev::Mapped e) {
     ++m.maps;
     Turn t{m};

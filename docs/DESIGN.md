@@ -1,15 +1,14 @@
 # i4d as an open display server
 
 **Status: the protocol is written and its four roles are served (no video
-yet); i4-head does not use them yet.** The four roles are specified in
+yet), and i4-head can use them on one machine (`--peers`).** The four roles are specified in
 `protocols/i4/` (XML, plus `README.md` for how messages are carried and for
 what is served short of the XML), validated by
 `wayland-scanner`, compiled as libwayland's own generated C (a ctest), and
 compiled into C++ types by the build. i4d serves all four on a second
-socket, and `i4-wm` is a window manager over it; i4-head uses none
-of them yet, and for it i4d still speaks the older link.
-`ARCHITECTURE.md`
-describes what runs; this describes where the server is going, and why.
+socket. `i4-wm` is a window manager over it, and `i4-head --peers` a whole
+head, window manager included; without that flag, and across a network,
+i4-head still speaks the older link. `ARCHITECTURE.md` describes what runs; this describes where the server is going, and why.
 
 ## Goal
 
@@ -595,11 +594,18 @@ Each step leaves ctest green and i4-head working.
    Begun: i4-wm runs (`src/manager/`; `i4-conform --wm`). It keeps its tree
    on the session and goes on from it when restarted. What it decides is
    `brain.cpp`, pure and portable, so that i4-head can hold the same one in
-   its model (`tests/test_brain.cpp`); `i3.cpp` is only its wire. It draws
-   no title bars, so tabs cannot be told apart yet (decorations, step 7).
-   Next: i4-head on this machine, beside the old link. Across a network it
-   needs video and the datagram lane first (step 3), so the old link goes
-   only after those.
+   its model (`tests/test_brain.cpp`); `manager.cpp` is who manages and
+   when, and `wire.cpp` the wire. i4-wm draws no title bars, so under it
+   tabs cannot be told apart yet (decorations, step 7).
+   `i4-head --peers` is the session's window manager on this machine: a
+   chord is decided in the head and drawn with no round trip, and
+   `head/peer.cpp` is all that knows the four roles. While another manages
+   it draws the scene it is sent, and takes over when somebody gives it a
+   command. A real one is run on a compositor nobody sees by
+   `tools/headless.sh` (ctest `headless_head`).
+   Next: make that the default once it has been lived with. Across a
+   network it needs video and the datagram lane first (step 3), so the old
+   link goes only after those.
 6. The server's frame clock, pacing and rate control; the control tail;
    adaptive parity.
 7. Nodes: subsurfaces, popups, layer-shell, decorations.

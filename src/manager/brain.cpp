@@ -78,6 +78,29 @@ Output* Brain::output(std::uint32_t id) {
     return it == outputs.end() ? nullptr : &*it;
 }
 
+void Brain::note(Facts facts) {
+    for (auto& o : facts.outputs) {
+        if (auto* known = output(o.id)) {
+            o.left = known->left;
+            *known = std::move(o);
+        } else {
+            outputs.push_back(std::move(o));
+        }
+    }
+    for (auto& w : facts.windows) {
+        if (auto* known = window(w.id)) {
+            w.told = known->told;
+            if (!w.fullscreen) w.fullscreen = known->fullscreen;
+            *known = std::move(w);
+        } else {
+            windows.push_back(std::move(w));
+        }
+    }
+    for (auto& [key, value] : facts.properties)
+        if (value.empty()) properties.erase(key);
+        else properties[key] = std::move(value);
+}
+
 Orders Brain::take_over() {
     auto left = unpack(properties);
     state_ = left ? std::move(*left) : wm::State{};

@@ -1,6 +1,9 @@
 // src/app/head.cpp — i4-head: attach a mayag window to a session.
 //
-//   i4-head [--link PATH | --link tcp:HOST:PORT] [--super] [--terminal CMD]
+//   i4-head [--link PATH | --link tcp:HOST:PORT | --peers [NAME]] [--super] [--terminal CMD]
+//
+// --peers attaches over the four roles (protocols/i4/) to the session on
+// this machine named, or the only one: i4-head is then its window manager.
 //
 // --link tcp:HOST:PORT attaches to a session on another machine (i4d
 // --remote tcp::PORT); frames arrive as compressed changed tiles.
@@ -17,6 +20,7 @@
 #include "../head/head.hpp"
 #include "../head/host.hpp"
 #include "native_mode.hpp"
+#include "peers.hpp"
 
 #include <unistd.h>
 
@@ -45,6 +49,7 @@ int main(int argc, char** argv) {
     const char* runtime = std::getenv("XDG_RUNTIME_DIR");
     std::string path = std::string(runtime ? runtime : "/tmp") + "/i4-link";
     std::string key_arg;
+    std::optional<std::string> peers;
     // Present each frame the moment it is drawn (no wait for vblank; the
     // host compositor may tear it in): the lowest latency there is. On by
     // default; --vsync or I4_VSYNC=1 for tear-free frames.
@@ -65,6 +70,7 @@ int main(int argc, char** argv) {
         const std::string_view a = argv[i];
         if (a == "--super") head::options.mod = wm::Mod::super;
         else if (a == "--link" && i + 1 < argc) path = argv[++i];
+        else if (a == "--peers") peers = i + 1 < argc && argv[i + 1][0] != '-' ? argv[++i] : "";
         else if (a == "--key" && i + 1 < argc) key_arg = argv[++i];
         else if (a == "--terminal" && i + 1 < argc) head::options.terminal = argv[++i];
         else if (a == "--vsync") vsync = true;
@@ -90,13 +96,35 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    auto link = transport::Channel::connect(path, key ? &*key : nullptr);
-    if (!link) {
-        if (key && link.error() == transport::ChannelError::io)
-            std::fprintf(stderr, "i4-head: the session at %s refused this key (wrong pairing key?)\n", path.c_str());
-        else
-            std::fprintf(stderr, "i4-head: no session at %s (start i4d first)\n", path.c_str());
+    std::unique_ptr<transport::Channel> link;
+    std::unique_ptr<head::Peer> peer;
+#if defined(I4_HEAD_PEERS)
+    if (peers) {
+        const auto socket = app::find_peers("i4-head", runtime ? runtime : "/tmp", *peers);
+        if (!socket) return 1;
+        peer = head::Peer::connect(*socket);
+        if (!peer) {
+            std::fprintf(stderr, "i4-head: no session at %s\n", socket->c_str());
+            return 1;
+        }
+        path.clear();
+    }
+#else
+    if (peers) {
+        std::fprintf(stderr, "i4-head: --peers is for a session on this machine, and this system has none\n");
         return 1;
+    }
+#endif
+    if (!peer) {
+        auto made = transport::Channel::connect(path, key ? &*key : nullptr);
+        if (!made) {
+            if (key && made.error() == transport::ChannelError::io)
+                std::fprintf(stderr, "i4-head: the session at %s refused this key (wrong pairing key?)\n", path.c_str());
+            else
+                std::fprintf(stderr, "i4-head: no session at %s (start i4d first)\n", path.c_str());
+            return 1;
+        }
+        link = std::make_unique<transport::Channel>(std::move(*made));
     }
 
     mayag::AppConfig cfg;
@@ -135,7 +163,9 @@ int main(int argc, char** argv) {
 
     jaal::run_options opt;
     opt.kernel = mayag::detail::kernel_options(cfg);
-    head::Host<head::Head, mayag::platform::Native> host{window, std::move(cfg), std::move(*link)};
+    using Host = head::Host<head::Head, mayag::platform::Native>;
+    auto host = peer ? Host{window, std::move(cfg), std::move(peer)} : Host{window, std::move(cfg), std::move(*link)};
+    head::options.peers = !link;
     // Across a network, frames come by datagram (UDP, the same port): a lost
     // packet never stalls the next frame. I4_TCP_ONLY=1 keeps them on TCP.
     if (key && std::getenv("I4_TCP_ONLY") == nullptr)

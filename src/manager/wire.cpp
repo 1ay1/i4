@@ -1,16 +1,9 @@
-// src/manager/i3.cpp — i3 as a window manager peer (i3.hpp): the wire.
-//
-// i4_manager_v1's events become the facts of brain.hpp, and its orders become
-// requests. What to do about any of it is the brain's.
-//
-// Tabs and title bars are not drawn yet: they are decorations, which i4d
-// accepts and shows to nobody.
-#include "i3.hpp"
+// src/manager/wire.cpp — i4_manager_v1, as values (wire.hpp).
+#include "wire.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstdio>
-#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -22,7 +15,6 @@
 #include <i4/wl/proto/wayland.hpp>
 #include <i4/wl/registry.hpp>
 
-#include "brain.hpp"
 #include "i4/base/match.hpp"
 
 namespace i4::manager {
@@ -66,137 +58,93 @@ std::uint32_t keysym(std::string_view name) {
 
 }  // namespace
 
-struct I3::Impl {
-    /// An object of the session's, and its facts until the batch ends: `id`,
-    /// which the brain knows it by, may be any of them.
-    template <class I, class Facts>
+struct Wire::Impl {
+    /// An object of the session's, and what it has said of itself. `id`,
+    /// which it is known by, may be any of that, so nothing goes on before
+    /// the batch ends.
+    template <class I, class Record>
     struct Known {
         Unique<I, 1> object;
-        Facts facts{};
-        bool passed_on = false;
+        Record facts{};
+        bool changed = true;
     };
     using OutputObject = Known<MO, Output>;
     using WindowObject = Known<W, Window>;
 
     Connection& conn;
-    Options options;
+    std::function<void(News)> hear;
     /// Kept: its events outlive the binding.
     Registry<Core> globals;
     Unique<M, 1> role;
     std::optional<Unique<C, 1>> control{};
-    M::holder holder = M::holder::none;
-    /// The session has said all there is, once.
-    bool ready = false;
     std::uint32_t spawns = 0;
-    Brain brain{options.settings};
     std::vector<std::unique_ptr<OutputObject>> outputs{};
     std::vector<std::unique_ptr<WindowObject>> windows{};
-
-    [[nodiscard]] bool mine() const { return ready && holder == M::holder::you; }
-
-    /// Where a fact about `k` goes: the brain's own record once it has one.
-    Window& at(WindowObject& k) {
-        auto* known = k.passed_on ? brain.window(k.facts.id) : nullptr;
-        return known ? *known : k.facts;
-    }
-    Output& at(OutputObject& k) {
-        auto* known = k.passed_on ? brain.output(k.facts.id) : nullptr;
-        return known ? *known : k.facts;
-    }
+    Properties properties{};
 
     void listen() {
         role.on<M::events::holder>([this](M::holder h) {
-            const bool was = mine();
-            holder = h;
-            if (ready && h == M::holder::none) role.send<M::requests::claim>(0u);
-            if (!was && mine()) take_over();
+            // Of what a window can ask, i3 does fullscreen.
+            if (h == M::holder::you) role.send<M::requests::capabilities>(M::capabilities::fullscreen);
+            hear(news::Held{h == M::holder::you ? Holder::you : h == M::holder::other ? Holder::other : Holder::none});
         });
         role.on<M::events::output>([this](Ref<MO> o) {
             auto* k = outputs.emplace_back(std::make_unique<OutputObject>(OutputObject{adopt(Proxy<MO, 1>{&conn, o.id})})).get();
-            k->object.on<MO::events::id>([k](std::uint32_t id) { k->facts.id = id; });
-            k->object.on<MO::events::name>([this, k](std::string_view s) { at(*k).name = s; });
+            const auto facts = [k]() -> Output& { return k->changed = true, k->facts; };
+            k->object.on<MO::events::id>([facts](std::uint32_t id) { facts().id = id; });
+            k->object.on<MO::events::name>([facts](std::string_view s) { facts().name = s; });
             k->object.on<MO::events::mode>(
-                [this, k](std::int32_t w, std::int32_t h, std::uint32_t, std::uint32_t) { at(*k).size = {w, h}; });
+                [facts](std::int32_t w, std::int32_t h, std::uint32_t, std::uint32_t) { facts().size = {w, h}; });
             k->object.on<MO::events::usable>(
-                [this, k](std::int32_t x, std::int32_t y, std::int32_t w, std::int32_t h) { at(*k).usable = {{x, y}, {w, h}}; });
-            k->object.on<MO::events::removed>([this, k] { at(*k).removed = true; });
+                [facts](std::int32_t x, std::int32_t y, std::int32_t w, std::int32_t h) { facts().usable = {{x, y}, {w, h}}; });
+            k->object.on<MO::events::removed>([facts] { facts().removed = true; });
         });
         role.on<M::events::window>([this](Ref<W> o) {
             auto* k = windows.emplace_back(std::make_unique<WindowObject>(WindowObject{adopt(Proxy<W, 1>{&conn, o.id})})).get();
-            k->object.on<W::events::id>([k](std::uint32_t id) { k->facts.id = id; });
-            k->object.on<W::events::app_id>([this, k](std::string_view s) { at(*k).app_id = s; });
-            k->object.on<W::events::title>([this, k](std::string_view s) { at(*k).title = s; });
-            k->object.on<W::events::parent>([this, k](Ref<W> p) { at(*k).dialog = static_cast<bool>(p); });
-            k->object.on<W::events::size_hints>([this, k](std::int32_t min_w, std::int32_t min_h, std::int32_t max_w, std::int32_t max_h) {
-                at(*k).min = {min_w, min_h};
-                at(*k).max = {max_w, max_h};
+            const auto facts = [k]() -> Window& { return k->changed = true, k->facts; };
+            k->object.on<W::events::id>([facts](std::uint32_t id) { facts().id = id; });
+            k->object.on<W::events::app_id>([facts](std::string_view s) { facts().app_id = s; });
+            k->object.on<W::events::title>([facts](std::string_view s) { facts().title = s; });
+            k->object.on<W::events::parent>([facts](Ref<W> p) { facts().dialog = static_cast<bool>(p); });
+            k->object.on<W::events::size_hints>([facts](std::int32_t min_w, std::int32_t min_h, std::int32_t max_w, std::int32_t max_h) {
+                facts().min = {min_w, min_h};
+                facts().max = {max_w, max_h};
             });
-            k->object.on<W::events::dimensions>([this, k](std::int32_t x, std::int32_t y) { at(*k).drew = {x, y}; });
-            k->object.on<W::events::asks>([this, k](W::ask what, std::uint32_t value) {
-                if (what == W::ask::fullscreen) at(*k).fullscreen = value != 0;
+            k->object.on<W::events::dimensions>([facts](std::int32_t x, std::int32_t y) { facts().drew = {x, y}; });
+            k->object.on<W::events::asks>([facts](W::ask what, std::uint32_t value) {
+                if (what == W::ask::fullscreen) facts().fullscreen = value != 0;
             });
-            k->object.on<W::events::interacted>([this, k] {
-                const wm::WindowId id{k->facts.id};
-                if (mine() && brain.focus() != id) carry_out(brain.act(wm::ev::WindowActivated{id}).orders);
-            });
-            k->object.on<W::events::closed>([this, k] { at(*k).closed = true; });
+            k->object.on<W::events::interacted>([this, k] { hear(news::Interacted{k->facts.id}); });
+            k->object.on<W::events::closed>([facts] { facts().closed = true; });
         });
-        role.on<M::events::property>([this](std::string_view key, std::span<const std::byte> value) {
-            if (value.empty()) brain.properties.erase(std::string(key));
-            else brain.properties[std::string(key)] = str(value);
-        });
-        role.on<M::events::update>([this] {
-            pass_on();
-            if (!std::exchange(ready, true)) {
-                if (holder == M::holder::none || options.replace) role.send<M::requests::claim>(options.replace ? 1u : 0u);
-            } else if (mine()) {
-                carry_out(brain.update());
-            } else if (holder == M::holder::other) {
-                brain.watch();
-            }
-            drop_gone();
-        });
+        role.on<M::events::property>(
+            [this](std::string_view key, std::span<const std::byte> value) { properties[std::string(key)] = str(value); });
+        role.on<M::events::update>([this] { end_batch(); });
         role.on<M::events::binding>([this](std::uint32_t asked, std::uint32_t id, M::binding_state is, std::uint32_t, auto) {
-            if (is == M::binding_state::pressed && mine() && id < options.bindings.size())
-                carry_out(brain.act(wm::ev::Run{options.bindings[id].script}).orders);
-            if (is != M::binding_state::interrupted) role.send<M::requests::handled>(asked);
+            if (is != M::binding_state::interrupted) hear(news::Chord{asked, id, is == M::binding_state::pressed});
         });
         role.on<M::events::message>([this](std::uint32_t asked, std::string_view name, std::span<const std::byte> body) {
-            const auto said = mine() ? brain.answer(name, str(body)) : Brain::Answered{{}, "not the window manager"};
-            carry_out(said.orders);
-            role.send<M::requests::reply>(asked, bytes(said.text).first(std::min(said.text.size(), kLargest)));
+            hear(news::Message{asked, std::string(name), str(body)});
         });
         if (control)
             control->on<C::events::failed>([](std::uint32_t, std::string_view why) {
-                std::fprintf(stderr, "i4-wm: could not start a program: %.*s\n", static_cast<int>(why.size()), why.data());
+                std::fprintf(stderr, "i4: could not start a program: %.*s\n", static_cast<int>(why.size()), why.data());
             });
     }
 
-    /// The batch is whole: what it introduced is the brain's now.
-    void pass_on() {
+    void end_batch() {
+        news::Batch batch;
         for (auto& o : outputs)
-            if (!std::exchange(o->passed_on, true)) brain.outputs.push_back(o->facts);
+            if (std::exchange(o->changed, false)) batch.facts.outputs.push_back(o->facts);
         for (auto& w : windows)
-            if (!std::exchange(w->passed_on, true)) brain.windows.push_back(w->facts);
-    }
-    /// Destroy the objects of what the brain has forgotten.
-    void drop_gone() {
-        std::erase_if(outputs, [&](const auto& o) { return o->passed_on && !brain.output(o->facts.id); });
-        std::erase_if(windows, [&](const auto& w) { return w->passed_on && !brain.window(w->facts.id); });
-    }
-
-    void take_over() {
-        role.send<M::requests::capabilities>(M::capabilities::fullscreen);
-        for (std::size_t i = 0; i < options.bindings.size(); ++i) {
-            const auto& b = options.bindings[i];
-            if (wm::lookup(options.bindings, b.chord) != &b.script) continue;  // a later one overrides it
-            if (const auto sym = keysym(b.chord.key))
-                role.send<M::requests::bind_sym>(static_cast<std::uint32_t>(i), mods_of(b.chord.mods), sym);
-            else
-                std::fprintf(stderr, "i4-wm: no key is called %s: binding ignored\n", b.chord.key.c_str());
-        }
-        carry_out(brain.take_over());
-        drop_gone();
+            if (std::exchange(w->changed, false)) {
+                batch.facts.windows.push_back(w->facts);
+                w->facts.fullscreen.reset();  // asked once
+            }
+        batch.facts.properties = std::exchange(properties, {});
+        hear(std::move(batch));
+        std::erase_if(outputs, [](const auto& o) { return o->facts.removed; });
+        std::erase_if(windows, [](const auto& w) { return w->facts.closed; });
     }
 
     void carry_out(const Orders& orders) {
@@ -247,28 +195,30 @@ struct I3::Impl {
                 [&](const order::Spawn& x) {
                     if (control) control->send<C::requests::spawn>(++spawns, x.command, x.output);
                 },
-                [&](const order::Store& x) { role.send<M::requests::set_property>(x.key, bytes(x.value)); });
+                [&](const order::Store& x) { role.send<M::requests::set_property>(x.key, bytes(x.value)); },
+                [&](const order::Claim& x) { role.send<M::requests::claim>(x.replace ? 1u : 0u); },
+                [&](const order::Bind& x) {
+                    if (const auto sym = keysym(x.chord.key)) role.send<M::requests::bind_sym>(x.id, mods_of(x.chord.mods), sym);
+                    else std::fprintf(stderr, "i4: no key is called %s: binding ignored\n", x.chord.key.c_str());
+                },
+                [&](const order::Handled& x) { role.send<M::requests::handled>(x.asked); },
+                [&](const order::Reply& x) { role.send<M::requests::reply>(x.asked, bytes(x.text)); });
     }
 };
 
-std::unique_ptr<I3> I3::attach(Connection& conn, Options options) {
+std::unique_ptr<Wire> Wire::attach(Connection& conn, std::function<void(News)> hear) {
     auto globals = Registry<Core>::discover(conn, Proxy<proto::wl_display>{&conn, 1});
     auto role = globals.bind<M, 1>();
     if (!role) return nullptr;
     auto control = globals.bind<C, 1>();
-    auto impl = std::make_unique<Impl>(Impl{conn, std::move(options), std::move(globals), adopt(*role)});
+    auto impl = std::make_unique<Impl>(Impl{conn, std::move(hear), std::move(globals), adopt(*role)});
     if (control) impl->control.emplace(adopt(*control));
     impl->listen();
-    return std::unique_ptr<I3>(new I3(std::move(impl)));
+    return std::unique_ptr<Wire>(new Wire(std::move(impl)));
 }
 
-I3::I3(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
-I3::~I3() = default;
-
-std::optional<bool> I3::manages() const {
-    if (impl_->mine()) return true;
-    if (impl_->ready && impl_->holder == M::holder::other) return false;
-    return std::nullopt;
-}
+Wire::Wire(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+Wire::~Wire() = default;
+void Wire::carry_out(const Orders& orders) { impl_->carry_out(orders); }
 
 }  // namespace i4::manager

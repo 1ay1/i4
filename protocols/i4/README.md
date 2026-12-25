@@ -7,9 +7,9 @@ i4d serves them on its peers' socket (below), and with `--peers-remote
 tcp:HOST:PORT` across a network, in the control and blob lanes over TCP; no
 datagram lane yet. `i4-conform --control`, `--input`, `--presenter` and
 `--manager` check them against a real i4d, the last three over the
-network too (`--across`). i4-head does not use them yet: it and i4d still speak
-the older link (`include/i4/link/protocol.hpp`). The
-build turns this XML into C++ types and compiles them with every other
+network too (`--across`). `i4-head --peers` uses all four on this machine;
+without that, and across a network, it and i4d still speak the older link
+(`include/i4/link/protocol.hpp`). The build turns this XML into C++ types and compiles them with every other
 protocol.
 
 Until a peer claims the session, a window manager inside i4d arranges it: an
@@ -74,10 +74,12 @@ Not yet as the presenter XML says:
   place. Applications are offered GPU layouts only while every output
   samples them; a GPU buffer made before an output that cannot sample it
   joined is not shown there.
-- `mode` is recorded and changes nothing: the session's one output keeps
-  the size i4d was started with, at scale 1.
-- A second `ready` changes nothing: what an output takes is fixed at the
-  first.
+- The session's one output is as big as the last `mode` any presenter made
+  ready, for all of them. `scale` is recorded and ignored: it is 1.
+- What a later `ready` adds (an encoding, a `format`) stays: nothing an
+  output takes is taken back.
+- `scene` comes to the session's manager too, for its own commits: such a
+  head ignores it.
 - There is no frame clock: an application's frame callback fires on
   `shown`, as with a head today, and the times in it are not used.
 - Nodes are windows' main surfaces only: no popup, subsurface, layer or

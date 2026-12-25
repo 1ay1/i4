@@ -4,7 +4,7 @@
 // what the session is told of it, that nothing is said twice, and what one
 // manager leaves for the next.
 #include "check.hpp"
-#include "manager/brain.hpp"
+#include "manager/manager.hpp"
 
 #include <algorithm>
 
@@ -260,4 +260,91 @@ TEST(commands_answer_and_have_effects) {
     CHECK((all<order::Close>(b.answer("command", "kill").orders) == std::vector{order::Close{1}}));
     CHECK(b.answer("command", "focus sideways").text.starts_with("at "));
     CHECK_EQ(b.answer("sing", "").text, std::string{"unknown message: sing"});
+}
+
+// -- who manages (manager.hpp) ---------------------------------------------------------
+
+namespace {
+
+/// Alt+h: focus left. The only binding.
+Options one_binding() {
+    return {.bindings = {*wm::parse_binding("$mod+h", "focus left", wm::Mod::alt)}};
+}
+news::Batch two_windows() { return {{{screen(1, "one")}, {toplevel(1, "a"), toplevel(2, "b")}, {}}}; }
+
+/// Bound to a session that `by` manages, and told all there is.
+Manager bound_to(Holder by) {
+    Manager m{one_binding()};
+    CHECK(m.hear(news::Held{by}).empty());
+    (void)m.hear(two_windows());
+    return m;
+}
+Manager in_charge() {
+    auto m = bound_to(Holder::none);
+    (void)m.hear(news::Held{Holder::you});
+    return m;
+}
+const wm::Event kLeft = wm::ev::Run{*wm::parse("focus left")};
+
+}  // namespace
+
+TEST(a_session_nobody_manages_is_claimed_once_all_of_it_is_known) {
+    Manager m{one_binding()};
+    CHECK(m.hear(news::Held{Holder::none}).empty() && !m.attached());
+    CHECK((m.hear(two_windows()) == Orders{order::Claim{false}}));
+    CHECK(m.attached() && !m.mine() && !m.manages());
+    const auto said = m.hear(news::Held{Holder::you});
+    CHECK(m.mine());
+    CHECK((all<order::Bind>(said) == std::vector{order::Bind{0, {wm::Mod::alt, "h"}}}));
+    CHECK_EQ(all<order::Place>(said).size(), 2u);
+    CHECK_EQ(all<order::Commit>(said).size(), 1u);
+}
+
+TEST(one_that_somebody_manages_is_waited_for) {
+    auto m = bound_to(Holder::other);
+    CHECK(m.manages() == false);
+    CHECK(m.hear(news::Batch{{{}, {toplevel(3, "c")}, {}}}).empty());
+    CHECK((m.hear(news::Held{Holder::none}) == Orders{order::Claim{false}}));
+    // Unless it is only here to listen.
+    Manager listener{{.claims = false}};
+    CHECK(listener.hear(news::Held{Holder::none}).empty() && listener.hear(two_windows()).empty() && listener.act(kLeft).empty());
+}
+
+TEST(a_command_given_here_takes_the_session_over_and_is_then_done) {
+    auto m = bound_to(Holder::other);
+    CHECK((m.act(kLeft) == Orders{order::Claim{true}}));
+    CHECK(!m.manages());  // not settled, until that is answered
+    CHECK(m.act(kLeft).empty());  // asked for once
+    const auto said = m.hear(news::Held{Holder::you});
+    // Both commands: left from the second of two, and left again, which wraps.
+    CHECK((all<order::Focus>(said) == std::vector{order::Focus{2}, order::Focus{1}, order::Focus{2}}));
+    // Done with: not again the next time.
+    (void)m.hear(news::Held{Holder::other});
+    CHECK(all<order::Focus>(m.hear(news::Held{Holder::you})).size() == 1);
+}
+
+TEST(a_chord_typed_elsewhere_is_done_and_always_answered) {
+    auto m = in_charge();
+    const auto said = m.hear(news::Chord{9, 0, true});
+    CHECK((all<order::Focus>(said) == std::vector{order::Focus{1}}));
+    CHECK((said.back() == Order{order::Handled{9}}));
+    CHECK((m.hear(news::Chord{10, 0, false}) == Orders{order::Handled{10}}));
+    CHECK((m.hear(news::Chord{11, 77, true}) == Orders{order::Handled{11}}));
+    CHECK((bound_to(Holder::other).hear(news::Message{3, "command", "kill"}) == Orders{order::Reply{3, "not the window manager"}}));
+}
+
+TEST(a_click_focuses_a_window_once) {
+    auto m = in_charge();
+    CHECK((all<order::Focus>(m.hear(news::Interacted{1})) == std::vector{order::Focus{1}}));
+    CHECK(m.hear(news::Interacted{1}).empty());
+}
+
+TEST(what_a_later_batch_does_not_mention_stands) {
+    auto m = in_charge();
+    auto a = toplevel(1, "a");
+    a.title = "renamed";
+    CHECK(m.hear(news::Batch{{{}, {a}, {}}}).empty());  // `told` survived: nothing is said twice
+    a.closed = true;
+    CHECK_EQ(all<order::Place>(m.hear(news::Batch{{{}, {a}, {}}})).size(), 1u);  // the other one, alone now
+    CHECK_EQ(m.brain().windows.size(), 1u);
 }

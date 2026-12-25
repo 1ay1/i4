@@ -77,12 +77,12 @@ if(TARGET i4-preview)
     add_test(NAME preview_headless COMMAND i4-preview --headless)
 
     add_executable(test_head test_head.cpp ${PROJECT_SOURCE_DIR}/src/head/head.cpp)
-    target_link_libraries(test_head PRIVATE i4_head i4_transport i4_warnings)
+    target_link_libraries(test_head PRIVATE i4_head i4_brain i4_transport i4_warnings)
     target_include_directories(test_head PRIVATE ${PROJECT_SOURCE_DIR}/src)
     add_test(NAME test_head COMMAND test_head)
 
     add_executable(test_launcher test_launcher.cpp ${PROJECT_SOURCE_DIR}/src/head/head.cpp)
-    target_link_libraries(test_launcher PRIVATE i4_head i4_session i4_transport i4_warnings)
+    target_link_libraries(test_launcher PRIVATE i4_head i4_brain i4_session i4_transport i4_warnings)
     target_include_directories(test_launcher PRIVATE ${PROJECT_SOURCE_DIR}/src)
     add_test(NAME test_launcher COMMAND test_launcher)
 endif()
@@ -113,6 +113,15 @@ if(TARGET i4-conform)
         add_test(NAME conform_${role}_across COMMAND i4-conform --${role} --across --i4d $<TARGET_FILE:i4d>)
         set_tests_properties(conform_${role}_across PROPERTIES TIMEOUT 60)
     endforeach()
+endif()
+
+# i4-head itself, on a compositor nobody sees.
+find_program(I4_SWAY sway)
+find_program(I4_WTYPE wtype)
+if(TARGET i4-head AND TARGET i4-wm AND I4_SWAY AND I4_WTYPE)
+    add_test(NAME headless_head
+             COMMAND sh -c "exec ${PROJECT_SOURCE_DIR}/tools/headless.sh -d $<TARGET_FILE_DIR:i4-head> -s 40 <${CMAKE_CURRENT_SOURCE_DIR}/headless/head.sh")
+    set_tests_properties(headless_head PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
 endif()
 
 add_subdirectory(wl)

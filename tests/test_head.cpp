@@ -254,3 +254,117 @@ TEST(i3_exit_quits) {
     h.send(mayag::KeyEvent{mayag::Key::e, mayag::Mods{.shift = true, .alt = true}});
     CHECK(h.kernel().quitting());
 }
+
+// -- over the four roles: the window manager is in here ----------------------------------
+
+namespace {
+
+struct Roles {
+    Roles() { options.peers = true; }
+    ~Roles() { options.peers = false; }
+    Roles(const Roles&) = delete;
+    Roles& operator=(const Roles&) = delete;
+};
+
+manager::Orders ordered(H& h) {
+    manager::Orders out;
+    for (const auto& o : h.effects<do_order>()) out.insert(out.end(), o.orders.begin(), o.orders.end());
+    h.record().clear();
+    return out;
+}
+template <class T>
+std::vector<T> all(const manager::Orders& orders) {
+    std::vector<T> out;
+    for (const auto& o : orders)
+        if (const auto* x = std::get_if<T>(&o)) out.push_back(*x);
+    return out;
+}
+
+/// Told of a session with one output and two windows, managed by `by`.
+void told(H& h, manager::Holder by) {
+    manager::Output o;
+    o.id = 1, o.name = "one", o.size = {1000, 800};
+    manager::Window a, b;
+    a.id = 1, a.app_id = "a";
+    b.id = 2, b.app_id = "b";
+    h.send(manager::News{manager::news::Held{by}});
+    h.send(manager::News{manager::news::Batch{{{o}, {a, b}, {}}}});
+}
+void managing(H& h) {
+    told(h, manager::Holder::none);
+    h.send(manager::News{manager::news::Held{manager::Holder::you}});
+    h.record().clear();
+}
+const mayag::KeyEvent kAltH{mayag::Key::h, mayag::Mods{.alt = true}};
+
+}  // namespace
+
+TEST(over_the_roles_it_says_its_size_and_then_claims) {
+    const Roles roles;
+    H h;
+    CHECK(said(h).empty());  // no hello: that is the link's
+    h.send(mayag::KeyEvent{mayag::Key::a, {}});
+    CHECK(said(h).empty());  // nothing to type into yet
+    told(h, manager::Holder::none);
+    const auto sizes = h.effects<do_resize>();
+    CHECK(sizes.size() == 1 && sizes.front().size == (Size<space::Desktop>{1280, 800 - static_cast<std::int32_t>(bar_height)}));
+    CHECK((ordered(h) == manager::Orders{manager::order::Claim{false}}));
+    h.send(manager::News{manager::news::Held{manager::Holder::you}});
+    CHECK_EQ(wm::shape(h.model().manager->brain().state()), std::string("H[a b*]"));
+    CHECK_EQ(all<manager::order::Commit>(ordered(h)).size(), 1u);
+}
+
+TEST(over_the_roles_a_chord_is_decided_here_and_drawn_at_once) {
+    const Roles roles;
+    H h;
+    managing(h);
+    h.send(kAltH);
+    CHECK_EQ(wm::shape(h.model().manager->brain().state()), std::string("H[a* b]"));
+    CHECK(h.model().arranged.keyboard_focus == wm::WindowId{1});
+    CHECK((all<manager::order::Focus>(ordered(h)) == std::vector{manager::order::Focus{1}}));
+}
+
+TEST(over_the_roles_a_click_focuses_before_it_arrives) {
+    const Roles roles;
+    H h;
+    managing(h);
+    h.send(mayag::MouseDown{{10.0f, 100.0f}});
+    CHECK((all<manager::order::Focus>(ordered(h)) == std::vector{manager::order::Focus{1}}));
+    h.send(mayag::MouseDown{{12.0f, 100.0f}});
+    CHECK(ordered(h).empty());
+}
+
+TEST(over_the_roles_anothers_arrangement_is_drawn_until_somebody_types_here) {
+    const Roles roles;
+    H h;
+    told(h, manager::Holder::other);
+    CHECK(ordered(h).empty());
+    h.send(Scene{{{wm::WindowId{2}, {{2, 2}, {496, 796}}, 0, true, 2, wm::kUnfocusedColour},
+                  {wm::WindowId{1}, {{502, 2}, {496, 796}}, 1, true, 2, wm::kFocusedColour}}});
+    const auto& tiles = h.model().arranged.screens.at(0).tiles;
+    CHECK_EQ(tiles.size(), 2u);
+    CHECK((tiles.at(1).frame == Rect<space::Desktop>{{500, 0}, {500, 800}}) && tiles.at(1).focused && tiles.at(1).label == "a");
+    CHECK(!tiles.at(0).focused);
+    h.send(kAltH);
+    CHECK((ordered(h) == manager::Orders{manager::order::Claim{true}}));
+    h.send(manager::News{manager::news::Held{manager::Holder::you}});
+    CHECK_EQ(wm::shape(h.model().manager->brain().state()), std::string("H[a* b]"));
+}
+
+TEST(over_the_roles_a_closed_window_gives_its_textures_back) {
+    const Roles roles;
+    H h;
+    managing(h);
+    mayag::ImageData img;
+    img.width = img.height = 1;
+    img.rgba = {1, 2, 3, 255};
+    h.send(Heard{link::down::Content{wm::WindowId{1}, 5, {1, 1}, link::down::ShmLayout{0, 4, true}},
+                 jaal::shared<mayag::ImageData>::make(std::move(img))});
+    CHECK(h.model().textures.contains(wm::WindowId{1}));
+    manager::Window a;
+    a.id = 1, a.closed = true;
+    h.record().clear();
+    h.send(manager::News{manager::news::Batch{{{}, {a}, {}}}});
+    CHECK(!h.model().textures.contains(wm::WindowId{1}));
+    CHECK_EQ(h.effects<do_forget>().size(), 1u);
+}

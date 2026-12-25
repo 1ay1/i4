@@ -28,11 +28,13 @@
 #include <string>
 #include <variant>
 
+#include "../manager/manager.hpp"
 #include "../transport/sendable.hpp"
 #include "i4/link/predict.hpp"
 #include "i4/link/protocol.hpp"
 #include "i4/wm/bindings.hpp"
 #include "launcher.hpp"
+#include "peer.hpp"
 #include "scene.hpp"
 
 namespace i4::head {
@@ -104,7 +106,7 @@ using Events = std::variant<mayag::KeyEvent, mayag::TextEvent, mayag::ComposeEve
                             mayag::ResizeEvent, mayag::FocusEvent, mayag::CloseRequest, mayag::Clicked,
                             mayag::Activated, mayag::Pressed, mayag::Released, mayag::Entered, mayag::Left,
                             mayag::Dragged, mayag::Scrolled, Heard, GpuDone, GpuReady, Lost, KeyInput, KeymapInput,
-                            RepeatInput, ModsInput, KeyboardLeft, ScrollInput, SoftwareVideo>;
+                            RepeatInput, ModsInput, KeyboardLeft, ScrollInput, SoftwareVideo, manager::News, Scene>;
 
 // -- what the program asks the host for -------------------------------------------
 
@@ -112,6 +114,16 @@ struct Say {
     link::Up message;
 };
 using do_say = jaal::pure_fx<Say, "head.say">;
+/// What the manager in here decided (Peer::carry_out).
+struct Order {
+    manager::Orders orders;
+};
+using do_order = jaal::pure_fx<Order, "head.order">;
+/// The screen's size, to the session (Peer::resize).
+struct Resize {
+    Size<space::Desktop> size;
+};
+using do_resize = jaal::pure_fx<Resize, "head.resize">;
 /// A window is gone: drop every GPU buffer imported for it.
 struct Forget {
     wm::WindowId window;
@@ -133,6 +145,8 @@ struct Options {
     bool zero_copy = true;
     /// Attached across a network (--link tcp:...): frames arrive as bytes.
     bool remote = false;
+    /// Attached over the four roles (peer.hpp), not the link.
+    bool peers = false;
 };
 
 /// Read once by init(): jaal's init takes no arguments.
@@ -140,7 +154,14 @@ inline Options options;
 
 struct Head {
     struct Model {
+        /// The session, over the link: a copy of its window manager's state,
+        /// which commands are predicted on.
         link::Replica replica;
+        /// The session, over the four roles: its window manager, right here.
+        /// Nothing is predicted: what it decides is so.
+        std::optional<manager::Manager> manager;
+        /// What to draw while somebody else's manager arranges the session.
+        Scene scene;
         wm::Bindings bindings;
         wm::Mod mod = wm::Mod::alt;
         Size<space::Desktop> screen{1280, 800};
@@ -194,9 +215,9 @@ struct Head {
     using Msg = std::variant<Heard, GpuDone, GpuReady, Lost, mayag::KeyEvent, mayag::TextEvent, mayag::Clicked, mayag::MouseMove,
                              mayag::MouseDown, mayag::MouseUp, mayag::ResizeEvent, Tick, ClearNotice,
                              mayag::CloseRequest, KeyInput, KeymapInput, RepeatInput, ModsInput, KeyboardLeft,
-                             ScrollInput, mayag::ScrollEvent, SoftwareVideo>;
-    using Cmd = mayag::Cmd<Msg, do_say, do_forget, do_cursor, mayag::upload_image, mayag::patch_image, mayag::release_image,
-                           mayag::set_title>;
+                             ScrollInput, mayag::ScrollEvent, SoftwareVideo, manager::News, Scene>;
+    using Cmd = mayag::Cmd<Msg, do_say, do_order, do_resize, do_forget, do_cursor, mayag::upload_image, mayag::patch_image,
+                           mayag::release_image, mayag::set_title>;
     using Sub = mayag::Sub<Msg>;
 
     static Cmd init(Model& m);
@@ -205,6 +226,8 @@ struct Head {
     static Cmd update(Model& m, GpuReady g);
     static Cmd update(Model& m, Lost);
     static Cmd update(Model& m, SoftwareVideo);
+    static Cmd update(Model& m, manager::News n);
+    static Cmd update(Model& m, Scene s);
     static Cmd update(Model& m, KeyInput k);
     static Cmd update(Model& m, KeymapInput k);
     static Cmd update(Model& m, RepeatInput r);

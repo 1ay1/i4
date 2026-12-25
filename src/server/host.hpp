@@ -404,6 +404,8 @@ private:
         std::string name;
         std::int32_t width = 0, height = 0;
         std::uint32_t scale = 120, refresh = 60000;
+        /// The size the session was last told it has (at a ready).
+        Size<space::Desktop> applied{};
         bool ready = false;
         /// i4_output_v1.encoding values, most wanted first.
         std::vector<std::uint32_t> encodings;

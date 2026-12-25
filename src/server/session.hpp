@@ -165,6 +165,7 @@ struct Session {
     static Cmd init(Model& m);
 
     static Cmd update(Model& m, ev::OutputReady e);
+    static Cmd update(Model& m, ev::Resized e);
     static Cmd update(Model& m, ev::Mapped e);
     static Cmd update(Model& m, ev::Retitled e);
     static Cmd update(Model& m, ev::Unmapped e);

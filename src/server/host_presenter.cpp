@@ -22,10 +22,9 @@
 //     next it named)
 //   * a GPU buffer is read by nobody here: one that cannot go in place (the
 //     output does not take `buffer`, or not that layout) is not shown
-//   * mode is recorded and changes nothing: the session's one output keeps
-//     the size i4d was started with, and scale 1
-//   * a second ready changes nothing: what an output takes is fixed at the
-//     first
+//   * the session has one output, whose size is the last mode any presenter
+//     gave; every presenter shows all of it. scale is recorded and ignored
+//   * a way to take frames can be added by a later ready, never taken back
 //   * the server keeps no frame clock: an application's frame callback
 //     fires on `shown`, as with a head today, and the times are not used
 //   * nodes are windows' main surfaces only (no popup, subsurface, layer or
@@ -137,32 +136,36 @@ void Host::bind_presenter(srv::Client& client, std::uint32_t version, id_t id) {
         ol->on<O::requests::encoding>(
             [out, &client](O::encoding e, O::chroma, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) {
                 if (e == O::encoding::buffer && client.carried()) return;
-                if (auto* o = out(); o && !o->ready && std::ranges::find(o->encodings, code(e)) == o->encodings.end())
+                if (auto* o = out(); o && std::ranges::find(o->encodings, code(e)) == o->encodings.end())
                     o->encodings.push_back(code(e));
             });
         ol->on<O::requests::format>([out](std::uint32_t fourcc, std::uint32_t hi, std::uint32_t lo) {
-            if (auto* o = out(); o && !o->ready) o->formats.push_back({fourcc, (std::uint64_t{hi} << 32) | lo});
+            if (auto* o = out()) o->formats.push_back({fourcc, (std::uint64_t{hi} << 32) | lo});
         });
         ol->on<O::requests::ready>([this, out, output] {
             auto* o = out();
-            if (!o || o->ready) return;  // a later ready: nothing it changes is applied yet
+            if (!o) return;
             const Out r{output.first, output.second};
             const auto takes = [o](O::encoding e) { return std::ranges::find(o->encodings, code(e)) != o->encodings.end(); };
             if (!takes(O::encoding::raw)) return r.post_error(O::error::no_raw, "every presenter takes the raw encoding");
-            o->ready = true;
-            o->id = next_output_++;
-            r.send<O::events::id>(o->id);
-            std::array<std::byte, 16> token{};
-            (void)::getrandom(token.data(), token.size(), 0);
-            r.send<O::events::token>(std::span<const std::byte>{token});
-            send_scene(output, *o);
-            // Now it is a head: the session sends it every window's frame,
-            // and offers applications the GPU layouts it samples in place.
+            // It is a head: the session sends it every window's frame, and
+            // offers applications the GPU layouts it samples in place.
             const auto head = o->head;
+            const Size<space::Desktop> size{o->width, o->height};
+            const bool resized = size != std::exchange(o->applied, size);
             link::up::Caps caps{};
             if (takes(O::encoding::buffer)) caps.formats = o->formats;
-            emit(ev::HeadJoined{head, peer_of(*output.first)});
-            emit(ev::HeadSaid{head, link::up::Hello{link::protocol}});
+            if (!std::exchange(o->ready, true)) {
+                o->id = next_output_++;
+                r.send<O::events::id>(o->id);
+                std::array<std::byte, 16> token{};
+                (void)::getrandom(token.data(), token.size(), 0);
+                r.send<O::events::token>(std::span<const std::byte>{token});
+                send_scene(output, *o);
+                emit(ev::HeadJoined{head, peer_of(*output.first)});
+                emit(ev::HeadSaid{head, link::up::Hello{link::protocol}});
+            }
+            if (resized) emit(ev::Resized{size});
             emit(ev::HeadSaid{head, std::move(caps)});
         });
         ol->on<O::requests::shown>([this, out, window_of, unready](std::uint32_t node, std::uint32_t generation, std::uint32_t,
