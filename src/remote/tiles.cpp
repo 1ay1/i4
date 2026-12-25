@@ -34,17 +34,42 @@ struct Grid {
 
 namespace {
 
+/// One number per row of pixels, equal for equal rows. Only ever compared
+/// within one process, never sent. A row whose number did not change is not
+/// looked at again, so the frame a head holds is exact only as far as this
+/// tells rows apart: every bit of every word reaches all 64 bits of the
+/// state (multiply carries a bit upward, the shift brings it back down), so
+/// two different rows agree with probability 2^-64, whatever differs.
+///
+/// Four independent chains, so a core hashes four words at once: this pass
+/// over the whole frame is most of what a typed letter costs, and it runs
+/// at memory speed.
 std::uint64_t hash_row(const std::byte* p, std::size_t n) {
-    // FNV-1a over 8-byte words (a row is whole pixels: n is a multiple of 4).
-    std::uint64_t h = 1469598103934665603ull;
+    constexpr std::uint64_t k = 0x9e3779b97f4a7c15ull;
+    const auto mix = [](std::uint64_t h, std::uint64_t w) {
+        h = (h ^ w) * k;
+        return h ^ (h >> 31);
+    };
+    std::uint64_t h0 = 0x243f6a8885a308d3ull, h1 = 0x13198a2e03707344ull, h2 = 0xa4093822299f31d0ull,
+                  h3 = 0x082efa98ec4e6c89ull;
     std::size_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        std::uint64_t w[4];
+        std::memcpy(w, p + i, 32);
+        h0 = mix(h0, w[0]);
+        h1 = mix(h1, w[1]);
+        h2 = mix(h2, w[2]);
+        h3 = mix(h3, w[3]);
+    }
     for (; i + 8 <= n; i += 8) {
         std::uint64_t w;
         std::memcpy(&w, p + i, 8);
-        h = (h ^ w) * 1099511628211ull;
+        h0 = mix(h0, w);
     }
-    for (; i < n; ++i) h = (h ^ std::to_integer<std::uint8_t>(p[i])) * 1099511628211ull;
-    return h;
+    for (; i < n; ++i) h1 = mix(h1, std::to_integer<std::uint8_t>(p[i]));
+    // Fold the lanes in turn: each is mixed again on the way, so no two
+    // can cancel.
+    return mix(mix(mix(mix(h0, n), h1), h2), h3);
 }
 
 }  // namespace
@@ -105,38 +130,73 @@ std::optional<link::down::Encoded> encode(Canvas& shadow, const Source& s, std::
     // A scroll (a terminal printing, a page moving): rows of the shadow that
     // reappear shifted. The head moves its copy the same way; the diff is
     // then against the moved shadow, so only revealed rows are new.
+    //
+    // The frame is read once, here, a hash per row. The shadow's hashes are
+    // kept from the last frame (after a frame the shadow IS that frame), so
+    // it is not read at all: a row whose hash did not change is not looked
+    // at again, and a typed letter costs one pass over the client's memory.
+    // With the client's damage, not even that: only damaged rows are read.
+    std::vector<std::uint64_t> now;
     if (!e.keyframe) {
-        // Cheap first: how many rows differ at all (memcmp stops at the first
-        // difference; an unchanged row is one pass at memory speed). A
-        // keystroke changes a few dozen rows; only a frame with many changed
-        // rows can be a scroll, and only then are rows hashed and voted on.
-        const auto src_row = [&](std::int32_t y) {
-            return s.memory.data() + s.offset + static_cast<std::size_t>(y) * static_cast<std::size_t>(s.stride);
+        auto& was = shadow.rows;
+        if (was.size() != static_cast<std::size_t>(s.height)) {
+            was.resize(static_cast<std::size_t>(s.height));
+            for (std::int32_t y = 0; y < s.height; ++y)
+                was[static_cast<std::size_t>(y)] = hash_row(shadow.pixels.data() + static_cast<std::size_t>(y) * pitch, pitch);
+        }
+        const auto read = [&](std::int32_t y) {
+            now[static_cast<std::size_t>(y)] =
+                hash_row(s.memory.data() + s.offset + static_cast<std::size_t>(y) * static_cast<std::size_t>(s.stride), pitch);
         };
+        if (s.damage) {
+            now = was;
+            std::vector<bool> damaged(static_cast<std::size_t>(s.height));
+            for (const auto& d : *s.damage) {
+                // Clamped in 64 bits: clients send INT32_MAX for "everything".
+                const auto y0 = std::clamp<std::int64_t>(d[1], 0, s.height);
+                const auto y1 = std::clamp<std::int64_t>(std::int64_t{d[1]} + d[3], 0, s.height);
+                if (d[2] <= 0 || std::int64_t{d[0]} + d[2] <= 0 || d[0] >= s.width) continue;
+                for (auto y = y0; y < y1; ++y) damaged[static_cast<std::size_t>(y)] = true;
+            }
+            for (std::int32_t y = 0; y < s.height; ++y)
+                if (damaged[static_cast<std::size_t>(y)]) read(y);
+        } else {
+            now.resize(static_cast<std::size_t>(s.height));
+            for (std::int32_t y = 0; y < s.height; ++y) read(y);
+        }
+        // A keystroke changes a few dozen rows; only a frame with many
+        // changed rows can be a scroll, and only then are they voted on.
         int changed_rows = 0;
         for (std::int32_t y = 0; y < s.height && changed_rows < 64; ++y)
-            changed_rows += std::memcmp(src_row(y), shadow.pixels.data() + static_cast<std::size_t>(y) * pitch, pitch) != 0;
-        std::vector<std::uint64_t> now, was;
-        if (changed_rows >= 64) {
-            now.resize(static_cast<std::size_t>(s.height));
-            was.resize(static_cast<std::size_t>(s.height));
-            for (std::int32_t y = 0; y < s.height; ++y) {
-                now[static_cast<std::size_t>(y)] = hash_row(src_row(y), pitch);
-                was[static_cast<std::size_t>(y)] = hash_row(shadow.pixels.data() + static_cast<std::size_t>(y) * pitch, pitch);
-            }
-        }
+            changed_rows += now[static_cast<std::size_t>(y)] != was[static_cast<std::size_t>(y)];
         if (auto m = changed_rows >= 64 ? find_move(now, was, s.width) : std::nullopt) {
             e.scroll = m;
             auto row = [&](std::int32_t y) { return shadow.pixels.data() + static_cast<std::size_t>(y) * pitch; };
+            auto moved = [&](std::int32_t y) {
+                std::memmove(row(y), row(y + m->dy), pitch);
+                was[static_cast<std::size_t>(y)] = was[static_cast<std::size_t>(y + m->dy)];
+            };
             if (m->dy > 0)
-                for (std::int32_t y = m->y; y < m->y + m->h; ++y) std::memmove(row(y), row(y + m->dy), pitch);
+                for (std::int32_t y = m->y; y < m->y + m->h; ++y) moved(y);
             else
-                for (std::int32_t y = m->y + m->h - 1; y >= m->y; --y) std::memmove(row(y), row(y + m->dy), pitch);
+                for (std::int32_t y = m->y + m->h - 1; y >= m->y; --y) moved(y);
         }
     }
+    const auto same = [&](std::int32_t y) {
+        return !e.keyframe && now[static_cast<std::size_t>(y)] == shadow.rows[static_cast<std::size_t>(y)];
+    };
     std::vector<std::byte> raw;
     for (std::uint32_t i = 0; i < g.count(); ++i) {
         const auto r = g.rect(i);
+        if (i % g.cols == 0) {
+            // A band of tiles none of whose rows changed: skip it whole.
+            bool band = false;
+            for (std::int32_t y = 0; !band && y < r.h; ++y) band = !same(r.y + y);
+            if (!band) {
+                i += g.cols - 1;
+                continue;
+            }
+        }
         const auto row_bytes = static_cast<std::size_t>(r.w) * 4;
         const auto at_src = [&](std::int32_t y) {
             return s.memory.data() + s.offset + static_cast<std::size_t>(r.y + y) * static_cast<std::size_t>(s.stride) +
@@ -146,7 +206,8 @@ std::optional<link::down::Encoded> encode(Canvas& shadow, const Source& s, std::
             return shadow.pixels.data() + static_cast<std::size_t>(r.y + y) * pitch + static_cast<std::size_t>(r.x) * 4;
         };
         bool changed = e.keyframe;
-        for (std::int32_t y = 0; !changed && y < r.h; ++y) changed = std::memcmp(at_src(y), at_dst(y), row_bytes) != 0;
+        for (std::int32_t y = 0; !changed && y < r.h; ++y)
+            changed = !same(r.y + y) && std::memcmp(at_src(y), at_dst(y), row_bytes) != 0;
         if (!changed) continue;
         e.tiles.push_back(i);
         for (std::int32_t y = 0; y < r.h; ++y) {
@@ -154,6 +215,8 @@ std::optional<link::down::Encoded> encode(Canvas& shadow, const Source& s, std::
             raw.insert(raw.end(), at_src(y), at_src(y) + row_bytes);
         }
     }
+    // Every tile was equal or has been copied: the shadow is this frame.
+    shadow.rows = std::move(now);
     e.raw_size = static_cast<std::uint32_t>(raw.size());
     if (!raw.empty()) {
         // One context per thread, reused: no allocation per frame.
@@ -225,6 +288,7 @@ bool apply(Canvas& c, std::int32_t width, std::int32_t height, const link::down:
     if (!e.keyframe && (c.width != width || c.height != height)) return false;  // a delta needs its base
     const auto raw = unpack(width, height, e);
     if (!raw) return false;
+    c.rows.clear();  // the pixels change here, not through encode()
     const Grid g{width, height, e.tile};
     if (e.keyframe) {
         c.width = width;

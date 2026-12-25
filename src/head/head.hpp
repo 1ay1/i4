@@ -44,7 +44,7 @@ namespace i4::head {
 /// into this window's texture (dmabuf, zero copy).
 struct Heard {
     link::Down message;
-    std::optional<jaal::shared<mayag::ImageData>> pixels;
+    std::optional<jaal::shared<mayag::ImageData>> pixels = std::nullopt;
     /// The dmabuf is on the GPU as this texture (imported once per client
     /// buffer, then rebound): nothing to upload. 0 = not imported.
     std::uint32_t texture = 0;

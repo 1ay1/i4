@@ -1,0 +1,112 @@
+#pragma once
+// src/app/conform.hpp — the pieces of i4-conform.
+//
+//   conform_echo.cpp   an app: answers each key press with one new frame
+//   conform_net.cpp    a link that behaves like a network (delay, jitter, loss)
+//   conform_head.cpp   a head with no screen: types, and times each answer
+//   conform_control.cpp  a control peer: i4_control_v1, request by request
+//   conform.cpp        runs them against a real i4d and judges the numbers
+//
+// Each is one small translation unit with no jaal program and no mayag, so
+// the tool builds in seconds and runs where there is no display.
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "../transport/channel.hpp"
+
+namespace i4::conform {
+
+// -- the app -----------------------------------------------------------------
+
+/// A Wayland client with one window. Every key press changes one 64x64 tile
+/// (what a letter typed in a terminal changes) and commits it, `draw` after
+/// the key arrived. Never returns: the caller kills the process.
+[[noreturn]] void echo_client(std::chrono::microseconds draw);
+
+// -- the network ---------------------------------------------------------------
+
+/// One direction's behaviour is the same both ways. Times are one way.
+struct Net {
+    std::string name;
+    double delay_ms = 0;   // every packet
+    double jitter_ms = 0;  // plus uniform [0, jitter]
+    double loss = 0;       // fraction of packets lost
+    /// What the path itself costs a request and its answer: two delays, and
+    /// the median / 99th percentile of two jitters. What a measurement shows
+    /// above this is the software's.
+    [[nodiscard]] double round_trip_p50() const { return 2 * delay_ms + jitter_ms; }
+    [[nodiscard]] double round_trip_p99() const { return 2 * delay_ms + 1.859 * jitter_ms; }
+};
+
+/// A relay between a head and i4d's --remote port that treats bytes as `net`
+/// says: TCP in order (a lost segment arrives two round trips late and
+/// holds what follows it, as a retransmission does), datagrams each on their
+/// own (lost, or late by delay + jitter, so they may overtake each other).
+/// Listens on 127.0.0.1:port(), TCP and UDP; serves one head.
+class Netsim {
+public:
+    Netsim(std::uint16_t target_port, Net net);
+    ~Netsim();
+    Netsim(const Netsim&) = delete;
+    Netsim& operator=(const Netsim&) = delete;
+    [[nodiscard]] bool ok() const { return port_ != 0; }
+    [[nodiscard]] std::uint16_t port() const { return port_; }
+    /// Datagrams relayed and dropped so far.
+    [[nodiscard]] std::uint64_t datagrams() const { return datagrams_.load(); }
+    [[nodiscard]] std::uint64_t dropped() const { return dropped_.load(); }
+
+private:
+    void run();
+    Net net_;
+    std::uint16_t target_ = 0, port_ = 0;
+    int listener_ = -1, udp_head_ = -1, udp_server_ = -1;
+    std::atomic<bool> stop_{false};
+    std::atomic<std::uint64_t> datagrams_{0}, dropped_{0};
+    std::thread thread_;
+};
+
+/// A TCP port on 127.0.0.1 nothing is listening on (its UDP twin too).
+[[nodiscard]] std::uint16_t free_port();
+
+// -- the head ------------------------------------------------------------------
+
+struct Measured {
+    /// Key sent to the first frame whose `input` reaches it, per key (ms).
+    std::vector<double> ms;
+    /// Keys no frame answered within the time allowed.
+    int unanswered = 0;
+    /// Frames whose `input` went backwards, or named input not yet sent.
+    int incoherent = 0;
+    /// Times the head had to ask for a window whole (a frame lost beyond repair).
+    int refreshes = 0;
+    /// Frames that came by datagram / on the link.
+    int by_datagram = 0, by_link = 0;
+    std::string error;  // why nothing could be measured
+};
+
+struct Typing {
+    int keys = 200;
+    int warm_up = 5;  // typed first, not counted
+    std::chrono::milliseconds gap{6};          // between an answer and the next key (plus up to as much again)
+    std::chrono::milliseconds patience{2000};  // for one answer
+};
+
+/// Attach to the session at `link` (a path, or tcp:HOST:PORT with `key`) as
+/// a head, type, and time every answer.
+[[nodiscard]] Measured measure(const std::string& link, const transport::Key* key, const Typing& typing);
+
+// -- the control peer ------------------------------------------------------------
+
+/// Speak i4_control_v1 to the session whose applications connect to
+/// `display` (its peers' socket is i4-peers.<display>), and check every
+/// answer against protocols/i4/i4-control-v1.xml. The session's one
+/// launchable application must be conform.cpp's. 0: all as specified.
+[[nodiscard]] int control(const std::string& display);
+
+}  // namespace i4::conform

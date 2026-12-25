@@ -123,8 +123,10 @@ Cmd Session::init(Model&) { return Cmd::perform<ev::AppsFound>(&scan_apps); }
 
 Cmd Session::update(Model& m, ev::AppsFound e) {
     m.apps = std::move(e.apps);
-    if (auto to = welcomed(m); !to.empty()) return fx::Send{std::move(to), link::Down{link::down::Apps{m.apps}}};
-    return {};
+    std::vector<Cmd> out;
+    if (auto to = welcomed(m); !to.empty()) out.push_back(fx::Send{std::move(to), link::Down{link::down::Apps{m.apps}}});
+    out.push_back(fx::Apps{m.apps});
+    return done(std::move(out));
 }
 
 namespace {
@@ -138,9 +140,10 @@ std::string program(const std::string& command) {
 }
 
 Cmd tell(const Model& m, std::string text) {
-    auto to = welcomed(m);
-    if (to.empty()) return {};
-    return fx::Send{std::move(to), link::Down{link::down::Notice{std::move(text)}}};
+    std::vector<Cmd> out;
+    if (auto to = welcomed(m); !to.empty()) out.push_back(fx::Send{std::move(to), link::Down{link::down::Notice{text}}});
+    out.push_back(fx::Notice{std::move(text)});
+    return done(std::move(out));
 }
 
 }  // namespace

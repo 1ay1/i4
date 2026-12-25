@@ -1,6 +1,13 @@
 // src/app/i4d.cpp — the session server: Session (the program) on Host (the shell).
 //
-//   i4d [--socket wayland-i4] [--link PATH] [--remote tcp:HOST:PORT [--key FILE]] [--output WxH] [--layout us]
+//   i4d [--socket wayland-i4] [--peers NAME] [--link PATH] [--remote tcp:HOST:PORT [--key FILE]] [--output WxH]
+//       [--layout us]
+//
+// --peers names a second Wayland socket, which applications are never told
+// of: i4's own protocols (protocols/i4) are served there, to scripts,
+// launchers and (in time) window managers and heads. Mode 0600. Unless
+// given it is i4-peers.<socket>, so whatever runs in the session finds it
+// at $XDG_RUNTIME_DIR/i4-peers.$WAYLAND_DISPLAY.
 //
 // --remote also accepts heads over the network, directly (tcp::7400 = every
 // address, port 7400). Every such link is encrypted and authenticated with a
@@ -18,6 +25,8 @@
 #include <cstdlib>
 #include <string>
 
+#include <sys/stat.h>
+
 #include "../server/host.hpp"
 #include "../server/session.hpp"
 
@@ -28,18 +37,20 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "i4d: XDG_RUNTIME_DIR is not set\n");
         return 1;
     }
-    std::string socket = "wayland-i4", link = std::string(runtime) + "/i4-link", layout = "us", remote,
+    std::string socket = "wayland-i4", peers, link = std::string(runtime) + "/i4-link", layout = "us", remote,
                 key_path = transport::default_key_path();
     int width = 1920, height = 1080;
     for (int i = 1; i + 1 < argc; ++i) {
         const std::string_view a = argv[i];
         if (a == "--socket") socket = argv[++i];
+        else if (a == "--peers") peers = argv[++i];
         else if (a == "--link") link = argv[++i];
         else if (a == "--remote") remote = argv[++i];
         else if (a == "--key") key_path = argv[++i];
         else if (a == "--layout") layout = argv[++i];
         else if (a == "--output") std::sscanf(argv[++i], "%dx%d", &width, &height);
     }
+    if (peers.empty()) peers = "i4-peers." + socket;
 
     transport::Key key{};
     if (!remote.empty()) {
@@ -67,8 +78,13 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "i4d: cannot listen on %s\n", socket.c_str());
         return 1;
     }
-    std::printf("i4d: WAYLAND_DISPLAY=%s  link %s%s%s  output %dx%d\n     apps log to %s/i4-apps.log\n", socket.c_str(),
-                link.c_str(), remote.empty() ? "" : "  remote ", remote.c_str(), width, height, runtime);
+    // The mode is the check: whoever may open it may start programs here.
+    if (!host.peers().add_socket(peers) || ::chmod((std::string(runtime) + "/" + peers).c_str(), 0600) != 0) {
+        std::fprintf(stderr, "i4d: cannot listen on %s\n", peers.c_str());
+        return 1;
+    }
+    std::printf("i4d: WAYLAND_DISPLAY=%s  peers %s  link %s%s%s  output %dx%d\n     apps log to %s/i4-apps.log\n", socket.c_str(),
+                peers.c_str(), link.c_str(), remote.empty() ? "" : "  remote ", remote.c_str(), width, height, runtime);
     if (!remote.empty())
         std::printf("     remote heads need the pairing key (%s):\n       i4-head --link tcp:THIS-HOST:PORT --key %s\n",
                     key_path.c_str(), transport::key_hex(key).c_str());

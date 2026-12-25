@@ -277,11 +277,19 @@ struct Video {
 /// its release point signalled by the session once every head has released
 /// the frame. A head never sees a client's timelines (a remote one could not
 /// use them, and drivers will not import another driver's syncobjs anyway).
+///
+/// `input` is how far into THIS head's input the client had been sent when
+/// it committed the frame: a head numbers what it sends (every Key,
+/// Modifiers, Motion, Button and Scroll, from 1, in order, whether or not it
+/// travels as a Sequenced), and the first frame with `input >= n` is the
+/// first that can show an answer to input n. So a head measures its own
+/// key-to-frame time exactly, with no probe. 0: none of its input yet.
 struct Content {
     wm::WindowId window;
     std::uint64_t generation;
     Size<space::Buffer> size;
     std::variant<ShmLayout, DmabufLayout, Encoded, Video> layout;
+    std::uint64_t input = 0;
     friend bool operator==(const Content&, const Content&) = default;
 };
 /// What can be launched on the session's machine (its .desktop files).

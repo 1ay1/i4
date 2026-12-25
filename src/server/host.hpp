@@ -40,6 +40,7 @@
 #include "../transport/channel.hpp"
 #include "../transport/datagram.hpp"
 #include "../remote/tiles.hpp"
+#include "damage.hpp"
 #include "keyboard.hpp"
 #include "encoder.hpp"
 #include "syncobj.hpp"
@@ -115,8 +116,10 @@ struct Pending {
     std::optional<std::optional<id_t>> attach;
     std::vector<id_t> frames;
     std::optional<SyncPoint> acquire, release;
-    /// Rectangles (x, y, w, h) the client says changed.
-    std::vector<std::array<std::int32_t, 4>> damage;
+    /// Rectangles (x, y, w, h) the client says changed: in buffer pixels
+    /// (wl_surface.damage_buffer), and in surface units (wl_surface.damage:
+    /// scaled at commit, when the buffer scale is known).
+    std::vector<remote::Rect> damage, damage_surface;
 };
 
 /// What the surface IS, as of its last commit.
@@ -145,6 +148,9 @@ struct Toplevel {
     Life life = life::Unmapped{};
     wm::WindowInfo info;
     std::uint64_t generation = 0;
+    /// Per head: how far into its input clients had been sent when this
+    /// content was committed (link::down::Content::input).
+    std::map<HeadId, std::uint64_t> inputs;
 };
 
 struct Surface {
@@ -184,10 +190,14 @@ struct Surface {
         std::optional<SyncPoint> release;
         std::vector<id_t> frames;
         std::uint64_t wait = 0;  // the eventfd's loop token, 0 = none
+        std::map<HeadId, std::uint64_t> inputs = {};  // as of the commit, not of the acquire
     };
     std::map<std::uint64_t, Staged> staged;
     std::uint64_t commits = 0;        // commits so far
     std::uint64_t content_commit = 0; // the commit `content` came from
+    /// What the client said changed, by commit: the rows an encoder for a
+    /// head across a network has to read, given the commit that head holds.
+    DamageLog damage;
     /// wl_pointer.set_cursor gave it the cursor role, with this hotspot
     /// (moved by wl_surface.offset, as the protocol says).
     bool cursor = false;
@@ -221,6 +231,9 @@ public:
     Host& operator=(const Host&) = delete;
 
     [[nodiscard]] srv::Display& display() { return display_; }
+    /// The peers' socket: i4's own protocols (protocols/i4), on the Wayland
+    /// wire, where no application can connect.
+    [[nodiscard]] srv::Display& peers() { return peers_; }
 
     // -- jaal ------------------------------------------------------------------
     template <class Cx>
@@ -257,18 +270,24 @@ public:
     void handle(const fx::Drop& e);
     /// Answers with ev::Launched: the program learns its launch's id.
     Event handle(const fx::Spawn& e);
+    void handle(const fx::Apps& e);
+    void handle(const fx::Notice& e);
 
 private:
     /// A protocol object, as (client, object id).
     using Key = std::pair<srv::Client*, id_t>;
     using Registration = jaal::platform::native_reactor::registration;
     struct HeadConn {
+        explicit HeadConn(transport::Channel c) : channel(std::move(c)) {}
         transport::Channel channel;
         std::optional<Registration> reg;
         bool writing = false;
         /// Across a network: frames go as changed tiles (remote/tiles.hpp),
         /// against what this head was last sent of each window.
         std::map<wm::WindowId, remote::Canvas> shadow;
+        /// The commit of each window that `shadow` holds (Surface::damage
+        /// says what has changed since).
+        std::map<wm::WindowId, std::uint64_t> seen;
         /// A window's newest frame, waiting while the link is backed up: a
         /// slow network skips frames instead of queueing stale ones.
         std::set<wm::WindowId> behind;
@@ -291,6 +310,10 @@ private:
         /// arrived ahead of a gap (a datagram lost; its link copy is coming).
         std::uint64_t next_input = 1;
         std::map<std::uint64_t, link::up::Sequenced> early;
+        /// The last input whose effects were written to clients: applied
+        /// (next_input - 1) as of the last flush. A commit read before that
+        /// flush cannot have been drawn knowing it.
+        std::uint64_t input_flushed = 0;
     };
     /// One numbered input from either path: applied once, in order.
     void sequenced(HeadId id, HeadConn& h, link::up::Sequenced s);
@@ -299,8 +322,10 @@ private:
     /// clients) whenever that changes. 1 with no heads.
     void rescale();
     std::int32_t scale_ = 1;
-    /// Encode `window`'s content for remote head `id` and send it.
-    void share_remote(HeadId id, HeadConn& h, wm::WindowId window);
+    /// Encode `window`'s content for remote head `id` and send it. false:
+    /// the head is gone (its link died, or the program dropped it), and `h`
+    /// with it.
+    [[nodiscard]] bool share_remote(HeadId id, HeadConn& h, wm::WindowId window);
     static constexpr std::size_t kBacklog = 256u << 10;  // bytes in flight before frames are skipped
 
     void start();
@@ -309,8 +334,20 @@ private:
     void emit(Event e) { if (emit_) emit_(std::move(e)); }
 
     // protocol (host_protocol.cpp)
-    void greet(srv::Client& c);
+    /// wl_display and wl_registry for a client of `d`; `gone` when it leaves.
+    void greet(srv::Display& d, srv::Client& c, void (Host::*gone)(srv::Client&));
     void publish_globals();
+
+    // peers (host_control.cpp)
+    void publish_peer_globals();
+    void bind_control(srv::Client& c, std::uint32_t version, id_t id);
+    void send_apps(srv::Client& c, id_t control);
+    void forget_peer(srv::Client& c);
+    std::map<std::uint64_t, Registration> peer_regs_;
+    /// Every bound i4_control_v1, and those that asked for the app list.
+    std::vector<Key> controls_, app_watchers_;
+    /// What can be launched (fx::Apps); nullopt until the first scan is in.
+    std::optional<std::vector<link::App>> apps_;
     void bind_compositor(srv::Client& c, std::uint32_t version, id_t id);
     void bind_shm(srv::Client& c, std::uint32_t version, id_t id);
     void bind_xdg(srv::Client& c, std::uint32_t version, id_t id);
@@ -333,7 +370,9 @@ private:
     void supersede(Surface& s, std::uint64_t n);
     /// `buffer` is now the window's content (or none: detached).
     void show(Surface& s, std::optional<id_t> buffer, std::optional<SyncPoint> release,
-              const std::vector<id_t>& frames);
+              const std::vector<id_t>& frames, std::map<HeadId, std::uint64_t> inputs);
+    /// Every head's input_flushed, now: what a commit read now may have seen.
+    [[nodiscard]] std::map<HeadId, std::uint64_t> inputs_sent() const;
     /// Loop tokens for acquire waits: [kSyncBase, kSyncBase + kSyncSpan),
     /// below the heads' range.
     static constexpr std::uint64_t kSyncBase = 1u << 8;
@@ -458,6 +497,7 @@ private:
     void send_modifiers(srv::Client& c, id_t keyboard);
     void send_keymap(srv::Client& c, id_t keyboard, std::uint32_t version);
 
+    srv::Display peers_;
     srv::Display display_;  // last: destroyed first; its teardown reads the maps above
 };
 

@@ -72,8 +72,11 @@ struct Watch {
 
     static Cmd update(Model& m, Heard h) {
         std::vector<Cmd> out;
-        if (const auto* c = std::get_if<link::down::Content>(&h.message))
+        if (const auto* c = std::get_if<link::down::Content>(&h.message)) {
+            // It reads no pixels: the buffer is the client's again at once.
+            out.push_back(Say{link::up::Released{c->window, c->generation}});
             out.push_back(Say{link::up::Shown{c->window, c->generation}});
+        }
         const bool ours = m.waiting && is<link::down::Applied>(h.message) &&
                           std::get<link::down::Applied>(h.message).by == m.waiting;
         if (auto ok = m.replica.receive(h.message); !ok) {

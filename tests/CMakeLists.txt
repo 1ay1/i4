@@ -18,6 +18,11 @@ add_executable(test_tiles test_tiles.cpp)
 target_link_libraries(test_tiles PRIVATE i4_remote i4_warnings)
 add_test(NAME test_tiles COMMAND test_tiles)
 
+add_executable(test_damage test_damage.cpp)
+target_link_libraries(test_damage PRIVATE i4_remote i4_warnings)
+target_include_directories(test_damage PRIVATE ${PROJECT_SOURCE_DIR}/src)
+add_test(NAME test_damage COMMAND test_damage)
+
 add_executable(test_frames test_frames.cpp)
 target_link_libraries(test_frames PRIVATE i4_remote i4_warnings)
 add_test(NAME test_frames COMMAND test_frames)
@@ -48,6 +53,16 @@ endforeach()
 add_test(NAME layering
          COMMAND ${CMAKE_COMMAND} -DROOT=${PROJECT_SOURCE_DIR} -P ${PROJECT_SOURCE_DIR}/cmake/layering.cmake)
 
+# protocols/i4 is for any Wayland library: libwayland's own generated code
+# for each file has to compile (wayland-scanner --strict does not check).
+find_program(I4_WAYLAND_SCANNER wayland-scanner)
+find_program(I4_CC NAMES cc gcc clang)
+if(I4_WAYLAND_SCANNER AND I4_CC)
+    add_test(NAME protocols_libwayland
+             COMMAND ${CMAKE_COMMAND} -DROOT=${PROJECT_SOURCE_DIR} -DOUT=${CMAKE_CURRENT_BINARY_DIR}/libwayland
+                     -DCC=${I4_CC} -P ${PROJECT_SOURCE_DIR}/cmake/libwayland.cmake)
+endif()
+
 if(TARGET i4-preview)
     add_test(NAME preview_headless COMMAND i4-preview --headless)
 
@@ -60,6 +75,17 @@ if(TARGET i4-preview)
     target_link_libraries(test_launcher PRIVATE i4_head i4_session i4_transport i4_warnings)
     target_include_directories(test_launcher PRIVATE ${PROJECT_SOURCE_DIR}/src)
     add_test(NAME test_launcher COMMAND test_launcher)
+endif()
+
+if(TARGET i4-conform)
+    # A real i4d, an app, a head with no screen, four links. It fails on a
+    # frame whose `input` is wrong or a key nobody answers; the latency
+    # budget itself is printed, and enforced with --check.
+    add_test(NAME conform_latency COMMAND i4-conform --latency --keys 40 --i4d $<TARGET_FILE:i4d>)
+    set_tests_properties(conform_latency PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
+    # The same i4d, spoken to as a control peer: i4_control_v1 as its XML says.
+    add_test(NAME conform_control COMMAND i4-conform --control --i4d $<TARGET_FILE:i4d>)
+    set_tests_properties(conform_control PROPERTIES TIMEOUT 60)
 endif()
 
 add_subdirectory(wl)

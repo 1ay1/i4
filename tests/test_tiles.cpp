@@ -1,6 +1,7 @@
 // tests/test_tiles.cpp — frames across a network: exact, incremental, safe.
 #include "check.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <random>
 
@@ -69,6 +70,32 @@ TEST(only_changed_tiles_travel) {
     CHECK(e && e->tiles == std::vector<std::uint32_t>{1u * 4u + 2u});
     CHECK(e && remote::apply(canvas, p.w, p.h, wire(*e)));
     CHECK(canvas.pixels == tight(p));
+}
+
+TEST(no_change_is_too_small_or_too_regular_to_be_seen) {
+    // Rows are told apart by a number each, kept from frame to frame, so the
+    // head's copy is exact only if that number sees everything. The hard
+    // case: two bytes change at once, each the top byte of a word (the
+    // alpha of a pixel), the same distance into the hash's stride. A hash
+    // that only carries bits upward misses about one in 256 of these.
+    Pool p{256, 64};
+    p.fill(11);
+    remote::Canvas shadow, canvas;
+    CHECK(remote::apply(canvas, p.w, p.h, *remote::encode(shadow, p.src())));
+    std::mt19937 r{12};
+    int missed = 0;
+    for (int i = 0; i < 4000; ++i) {
+        const auto y = static_cast<std::int32_t>(r() % 64);
+        auto& a = p.px(1, y)[3];  // byte 7: the top of word 0
+        auto& b = p.px(9, y)[3];  // byte 39: the top of word 4, the same lane
+        a = static_cast<std::byte>(std::to_integer<unsigned>(a) ^ (1 + r() % 255));
+        b = static_cast<std::byte>(std::to_integer<unsigned>(b) ^ (1 + r() % 255));
+        const auto e = remote::encode(shadow, p.src());
+        if (!e || e->tiles != std::vector<std::uint32_t>{0u} || !remote::apply(canvas, p.w, p.h, *e)) ++missed;
+    }
+    CHECK(missed == 0);
+    CHECK(canvas.pixels == tight(p));
+    CHECK(shadow.pixels == tight(p));
 }
 
 TEST(a_resize_is_a_keyframe) {
@@ -217,6 +244,48 @@ TEST(damaged_tiles_read_as_runs_pack_and_apply_exactly) {
                 if (s[3] == 255 && (o[0] != s[2] || o[1] != s[1] || o[2] != s[0])) same = false;
             }
     CHECK(same);
+}
+
+TEST(with_damage_only_damaged_rows_are_read_and_the_result_is_the_same) {
+    Pool p{256, 192};
+    p.fill(21);
+    remote::Canvas with, without, canvas;
+    CHECK(remote::apply(canvas, p.w, p.h, *remote::encode(with, p.src())));
+    (void)remote::encode(without, p.src());
+    std::mt19937 r{22};
+    for (int i = 0; i < 200; ++i) {
+        // A client paints a few rectangles and says so (one of them the way
+        // clients say "everything below here": past the edge, huge).
+        std::vector<remote::Rect> damage;
+        for (int k = static_cast<int>(r() % 3); k >= 0; --k) {
+            const auto x = static_cast<std::int32_t>(r() % 250), y = static_cast<std::int32_t>(r() % 190);
+            const auto w = static_cast<std::int32_t>(1 + r() % 40), h = static_cast<std::int32_t>(1 + r() % 20);
+            for (auto py = y; py < std::min(p.h, y + h); ++py)
+                for (auto px = x; px < std::min(p.w, x + w); ++px) p.px(px, py)[r() % 4] = static_cast<std::byte>(r());
+            damage.push_back(i % 50 == 49 ? remote::Rect{x, y, INT32_MAX, INT32_MAX} : remote::Rect{x, y, w, h});
+        }
+        auto src = p.src();
+        const auto whole = remote::encode(without, src);
+        src.damage = damage;
+        const auto e = remote::encode(with, src);
+        CHECK(e && whole && e->tiles == whole->tiles && e->data == whole->data);
+        CHECK(e && remote::apply(canvas, p.w, p.h, wire(*e)));
+    }
+    CHECK(canvas.pixels == tight(p));
+    CHECK(with.pixels == tight(p) && with.rows == without.rows);
+    // No damage: nothing is read, nothing is sent.
+    auto src = p.src();
+    src.damage = std::span<const remote::Rect>{};
+    const auto e = remote::encode(with, src);
+    CHECK(e && e->tiles.empty());
+    // A scroll the client damaged is still found as a scroll.
+    std::memmove(p.px(0, 0), p.px(0, 16), static_cast<std::size_t>(p.stride) * static_cast<std::size_t>(p.h - 16));
+    const std::vector<remote::Rect> all = {{0, 0, p.w, p.h}};
+    src.damage = all;
+    const auto s = remote::encode(with, src);
+    CHECK(s && s->scroll && s->scroll->dy == 16);
+    CHECK(s && remote::apply(canvas, p.w, p.h, wire(*s)));
+    CHECK(canvas.pixels == tight(p));
 }
 
 TEST(a_terminal_keystroke_is_small) {

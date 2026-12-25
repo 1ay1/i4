@@ -212,6 +212,7 @@ private:
 
     std::mutex out_mutex_;
     std::vector<wire::word> out_;
+    std::size_t out_sent_ = 0;  // bytes of out_ already written to the socket
     std::vector<int> out_fds_;
 
     std::vector<wire::word> in_;

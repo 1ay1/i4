@@ -602,9 +602,12 @@ std::expected<std::vector<Packet>, ChannelError> Channel::receive() {
         if (closed && out.empty()) return std::unexpected(ChannelError::closed);
         return out;
     }
-    std::vector<std::byte> buf(max_packet);
+    // Room for the largest packet, made once and never cleared: only what a
+    // packet fills is ever touched. (A fresh zeroed buffer per call was 4 MB
+    // of memory written for every key and every frame on a local link.)
+    thread_local const auto buf = std::make_unique_for_overwrite<std::byte[]>(max_packet);
     for (;;) {
-        iovec io{buf.data(), buf.size()};
+        iovec io{buf.get(), max_packet};
         msghdr msg{};
         msg.msg_iov = &io;
         msg.msg_iovlen = 1;
@@ -639,7 +642,7 @@ std::expected<std::vector<Packet>, ChannelError> Channel::receive() {
             }
         }
         if ((msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0) return std::unexpected(ChannelError::too_big);
-        p.bytes.assign(buf.begin(), buf.begin() + n);
+        p.bytes.assign(buf.get(), buf.get() + n);
         out.push_back(std::move(p));
     }
 }

@@ -84,7 +84,7 @@ struct Session {
     using Msg = Event;
     using Cmd = jaal::Cmd<Msg, do_configure, do_close, do_keyboard_focus, do_pointer_at, do_key, do_button, do_send,
                           do_share, do_frames_done, do_release, do_formats, do_drop, do_spawn, do_keyboard,
-                          do_modifiers, do_scroll>;
+                          do_modifiers, do_scroll, do_apps, do_notice>;
 
     /// Scan the .desktop files off the loop; they arrive as ev::AppsFound.
     static Cmd init(Model& m);

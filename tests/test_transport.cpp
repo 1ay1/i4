@@ -2,6 +2,8 @@
 #include "check.hpp"
 
 #include <chrono>
+#include <cstdio>
+#include <ctime>
 #include <future>
 #include <thread>
 
@@ -144,4 +146,28 @@ TEST(a_tampered_packet_closes_the_link) {
     const unsigned char forged[] = {20, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
     (void)::send(p.client.fd(), forged, sizeof(forged), 0);
     CHECK(!pump(p.server).has_value());
+}
+
+TEST(a_small_packet_on_a_local_link_costs_a_small_packet) {
+    // Receiving once cleared room for the largest packet (4 MB) on every
+    // call: over a millisecond added to every key on a head on the same
+    // machine. In CPU time, so a busy machine does not change the answer.
+    auto p = Channel::pair();
+    CHECK(p.has_value());
+    if (!p) return;
+    const auto cpu_ms = [] {
+        timespec t{};
+        ::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+        return static_cast<double>(t.tv_sec) * 1e3 + static_cast<double>(t.tv_nsec) / 1e6;
+    };
+    const auto t0 = cpu_ms();
+    std::size_t got = 0;
+    for (int i = 0; i < 2000; ++i) {
+        (void)p->first.send(bytes("key"));
+        if (auto r = p->second.receive()) got += r->size();
+    }
+    const auto ms = cpu_ms() - t0;
+    std::printf("  2000 packets sent and received in %.1f ms of CPU\n", ms);
+    CHECK(got == 2000u);
+    CHECK(ms < 60);  // about 5 here; clearing 4 MB each time is several hundred
 }

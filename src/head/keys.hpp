@@ -44,6 +44,11 @@ namespace i4::head {
         case K::ctrl:
         case K::alt:
         case K::super:
+        case K::hyper:
+        case K::meta:
+        case K::level3_shift:
+        case K::level5_shift:
+        case K::num_lock:
         case K::caps_lock: return std::nullopt;
         case K::f1: return "F1";
         case K::f2: return "F2";
@@ -104,6 +109,32 @@ namespace i4::head {
         case K::period: return "period";
         case K::slash: return "slash";
         case K::grave: return "grave";
+        case K::f13: return "F13";
+        case K::f14: return "F14";
+        case K::f15: return "F15";
+        case K::f16: return "F16";
+        case K::f17: return "F17";
+        case K::f18: return "F18";
+        case K::f19: return "F19";
+        case K::f20: return "F20";
+        case K::f21: return "F21";
+        case K::f22: return "F22";
+        case K::f23: return "F23";
+        case K::f24: return "F24";
+        case K::print_screen: return "Print";
+        case K::scroll_lock: return "Scroll_Lock";
+        case K::pause: return "Pause";
+        case K::menu: return "Menu";
+        case K::kp_multiply: return "KP_Multiply";
+        case K::kp_add: return "KP_Add";
+        case K::kp_begin: return "KP_Begin";
+        case K::media_play_pause: return "XF86AudioPlay";
+        case K::media_stop: return "XF86AudioStop";
+        case K::media_next: return "XF86AudioNext";
+        case K::media_prev: return "XF86AudioPrev";
+        case K::volume_down: return "XF86AudioLowerVolume";
+        case K::volume_up: return "XF86AudioRaiseVolume";
+        case K::volume_mute: return "XF86AudioMute";
     }
     return std::nullopt;
 }
@@ -209,6 +240,38 @@ namespace i4::head {
         case K::insert: return 110;
         case K::del: return 111;
         case K::super: return 125;
+        case K::kp_multiply: return 55;
+        case K::num_lock: return 69;
+        case K::scroll_lock: return 70;
+        case K::kp_begin: return 76;
+        case K::kp_add: return 78;
+        case K::print_screen: return 99;
+        case K::volume_mute: return 113;
+        case K::volume_down: return 114;
+        case K::volume_up: return 115;
+        case K::pause: return 119;
+        case K::menu: return 127;
+        case K::media_next: return 163;
+        case K::media_play_pause: return 164;
+        case K::media_prev: return 165;
+        case K::media_stop: return 166;
+        case K::f13: return 183;
+        case K::f14: return 184;
+        case K::f15: return 185;
+        case K::f16: return 186;
+        case K::f17: return 187;
+        case K::f18: return 188;
+        case K::f19: return 189;
+        case K::f20: return 190;
+        case K::f21: return 191;
+        case K::f22: return 192;
+        case K::f23: return 193;
+        case K::f24: return 194;
+        // No key of their own: a layout puts them on another key's code.
+        case K::hyper:
+        case K::meta:
+        case K::level3_shift:
+        case K::level5_shift: return std::nullopt;
     }
     return std::nullopt;
 }

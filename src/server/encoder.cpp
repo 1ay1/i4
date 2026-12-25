@@ -25,6 +25,12 @@ using CUarray = struct CUarray_st*;
 using CUgraphicsResource = struct CUgraphicsResource_st*;
 using CUdeviceptr = unsigned long long;
 using CUresult = int;
+// libavutil/hwcontext_cuda.h holds one by value (AVCUDAFramesContext).
+struct CUDA_ARRAY3D_DESCRIPTOR {
+    std::size_t Width, Height, Depth;
+    int Format;
+    unsigned NumChannels, Flags;
+};
 
 extern "C" {
 #include <libavcodec/avcodec.h>

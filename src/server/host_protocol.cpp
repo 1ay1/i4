@@ -84,29 +84,29 @@ void Host::answer_frames(srv::Client& c, const std::vector<id_t>& frames, std::u
 
 // -- every client starts here --------------------------------------------------------
 
-void Host::greet(srv::Client& client) {
-    client.on_destroy([this](srv::Client& c) { forget(c); });
+void Host::greet(srv::Display& display, srv::Client& client, void (Host::*gone)(srv::Client&)) {
+    client.on_destroy([this, gone](srv::Client& c) { (this->*gone)(c); });
     client.add_object(
         1,
-        [this, &client](std::uint32_t opcode, wire::Decoder& d) {
+        [this, &display, &client](std::uint32_t opcode, wire::Decoder& d) {
             if (opcode == display_sync) {
                 const id_t cb = d.get_u32();
-                if (!d.bad) answer_frames(client, {cb}, display_.next_serial());
+                if (!d.bad) answer_frames(client, {cb}, display.next_serial());
             } else if (opcode == display_get_registry) {
                 const id_t reg = d.get_u32();
                 if (d.bad) return;
                 client.add_object(
                     reg,
-                    [this, &client](std::uint32_t op, wire::Decoder& rd) {
+                    [&display, &client](std::uint32_t op, wire::Decoder& rd) {
                         if (op != registry_bind) return;
                         const std::uint32_t name = rd.get_u32();
                         const std::string_view iface = rd.get_string();
                         const std::uint32_t ver = rd.get_u32();
                         const id_t nid = rd.get_u32();
-                        if (!rd.bad) display_.handle_bind(client, name, iface, ver, nid);
+                        if (!rd.bad) display.handle_bind(client, name, iface, ver, nid);
                     },
                     {});
-                display_.send_globals_to(client, reg);
+                display.send_globals_to(client, reg);
             }
         },
         {});
@@ -144,6 +144,13 @@ void Host::destroyed(Surface& s) {
     if (s.toplevel)
         if (const auto* m = std::get_if<life::Mapped>(&s.toplevel->life)) {
             windows_.erase(m->window);
+            // What remote heads were sent of it is no use to anyone now.
+            for (auto& [id, h] : heads_) {
+                h.shadow.erase(m->window);
+                h.seen.erase(m->window);
+                h.streams.erase(m->window);
+                h.behind.erase(m->window);
+            }
             emit(ev::Unmapped{m->window});
         }
 }
@@ -222,14 +229,17 @@ void Host::bind_compositor(srv::Client& client, std::uint32_t version, id_t id) 
             destroyed(*it->second);
             surfaces_.erase(it);
         });
-        // Damage: what changed since the last commit (scale 1: surface and
-        // buffer coordinates agree). It decides what a head across a
-        // network is sent: a typed character is a few tiles, not a frame.
-        const auto damaged = [this, &client, sid](std::int32_t dx, std::int32_t dy, std::int32_t dw, std::int32_t dh) {
-            if (auto* x = surface(&client, sid)) x->pending.damage.push_back({dx, dy, dw, dh});
-        };
-        sl->on<wl_surface::requests::damage>(damaged);
-        sl->on<wl_surface::requests::damage_buffer>(damaged);
+        // Damage: what changed since the last commit. It decides what a head
+        // across a network is sent, and what of the frame is read at all: a
+        // typed character is a few tiles, not a frame.
+        sl->on<wl_surface::requests::damage>(
+            [this, &client, sid](std::int32_t dx, std::int32_t dy, std::int32_t dw, std::int32_t dh) {
+                if (auto* x = surface(&client, sid)) x->pending.damage_surface.push_back({dx, dy, dw, dh});
+            });
+        sl->on<wl_surface::requests::damage_buffer>(
+            [this, &client, sid](std::int32_t dx, std::int32_t dy, std::int32_t dw, std::int32_t dh) {
+                if (auto* x = surface(&client, sid)) x->pending.damage.push_back({dx, dy, dw, dh});
+            });
         sl->on<wl_surface::requests::set_opaque_region>([](Ref<wl_region>) {});
         sl->on<wl_surface::requests::set_input_region>([](Ref<wl_region>) {});
         sl->on<wl_surface::requests::set_buffer_scale>([this, &client, sid](std::int32_t scale) {
@@ -281,6 +291,7 @@ void Host::committed(Surface& s) {
     const auto release = s.pending.attach && *s.pending.attach ? s.pending.release : std::nullopt;
     const bool attached = s.pending.attach.has_value();
     auto damage = std::move(s.pending.damage);
+    for (const auto& d : s.pending.damage_surface) damage.push_back(to_buffer(d, s.buffer_scale));
     const auto frames = commit(s.current, s.pending);
     const auto n = ++s.commits;
 
@@ -305,13 +316,15 @@ void Host::committed(Surface& s) {
         enter_outputs(s);
         emit(ev::Mapped{w, t.info});
     }
-    (void)damage;  // recorded, not yet used: remote heads diff on the GPU (clients often damage everything)
+    // Damage with no buffer belongs to the newest frame, which may still be
+    // on its way (see below).
+    s.damage.note(!attached && !s.staged.empty() ? s.staged.rbegin()->first : n, damage);
 
     if (acquire) {
         // Explicit sync: the GPU may still be drawing it. It becomes the
         // content when the kernel says the acquire point has signalled (an
         // eventfd on the loop: no thread, no CPU wait, no head involved).
-        Surface::Staged st{s.current.buffer, release, frames, 0};
+        Surface::Staged st{s.current.buffer, release, frames, 0, inputs_sent()};
         if (auto ev = syncobjs_.when(acquire->timeline->handle, acquire->value)) {
             auto token = kSyncBase + (next_wait_++ % kSyncSpan);
             while (waits_.contains(token)) token = kSyncBase + (next_wait_++ % kSyncSpan);
@@ -336,7 +349,7 @@ void Host::committed(Surface& s) {
     }
     // Implicit sync (or a detach): ready now, and newer than anything staged.
     supersede(s, n);
-    show(s, s.current.buffer, std::nullopt, frames);
+    show(s, s.current.buffer, std::nullopt, frames, inputs_sent());
 }
 
 void Host::acquired(Surface& s, std::uint64_t n) {
@@ -359,7 +372,7 @@ void Host::acquired(Surface& s, std::uint64_t n) {
         return;
     }
     s.content_commit = n;
-    show(s, st.buffer, std::move(st.release), st.frames);
+    show(s, st.buffer, std::move(st.release), st.frames, std::move(st.inputs));
 }
 
 void Host::supersede(Surface& s, std::uint64_t n) {
@@ -374,13 +387,21 @@ void Host::supersede(Surface& s, std::uint64_t n) {
     answer_frames(*s.client, frames, now_ms());
 }
 
+std::map<HeadId, std::uint64_t> Host::inputs_sent() const {
+    std::map<HeadId, std::uint64_t> out;
+    for (const auto& [id, h] : heads_)
+        if (h.input_flushed != 0) out.emplace(id, h.input_flushed);
+    return out;
+}
+
 void Host::show(Surface& s, std::optional<id_t> buffer, std::optional<SyncPoint> release,
-                const std::vector<id_t>& frames) {
+                const std::vector<id_t>& frames, std::map<HeadId, std::uint64_t> inputs) {
     auto& t = *s.toplevel;
     const auto w = std::get<life::Mapped>(t.life).window;
     if (buffer && buffers_.contains({s.client, *buffer})) {
         s.content = buffer;
         ++t.generation;
+        t.inputs = std::move(inputs);
         for (auto cb : frames) s.owed.emplace(t.generation, cb);
         // A head reads this buffer's memory; it goes back to the client
         // only when that frame has been shown and released by every head.
@@ -394,8 +415,10 @@ void Host::show(Surface& s, std::optional<id_t> buffer, std::optional<SyncPoint>
         emit(ev::Committed{w, t.generation});
         return;
     }
-    // Detached: nothing is on screen from this surface any more.
+    // Detached: nothing is on screen from this surface any more, and what
+    // comes next is new from edge to edge whatever its damage says.
     s.content.reset();
+    s.damage.forget(s.commits);
     if (release) syncobjs_.signal(release->timeline->handle, release->value);
     release_held(s, std::numeric_limits<std::uint64_t>::max());
     answer_frames(*s.client, frames, now_ms());
@@ -582,17 +605,19 @@ void Host::bind_seat(srv::Client& client, std::uint32_t version, id_t id) {
 }
 
 void Host::bind_output(srv::Client& client, std::uint32_t version, id_t id) {
-    // One fixed output advertised for now; heads report real ones next.
+    // The session's one output, as configured: heads report real ones next.
     auto l = std::make_shared<srv::RequestListener<wl_output>>();
     l->on<wl_output::requests::release>([this, &client, id] {
         std::erase_if(outputs_[&client], [&](const auto& o) { return o.first == id; });
     });
     auto out = client.bind_resource<wl_output, 4>(id, l, version);
     outputs_[&client].emplace_back(id, version);
-    out.send<wl_output::events::geometry>(0, 0, 0, 0, wl_output::subpixel::unknown, "i4", "i4", wl_output::transform::normal);
-    out.send<wl_output::events::mode>(wl_output::mode::current, 1920, 1080, 60000);
+    const auto& o = options_.output;
+    out.send<wl_output::events::geometry>(o.rect.left(), o.rect.top(), 0, 0, wl_output::subpixel::unknown, "i4", "i4",
+                                          wl_output::transform::normal);
+    out.send<wl_output::events::mode>(wl_output::mode::current, o.rect.size.width, o.rect.size.height, 60000);
     if (version >= 2) out.send<wl_output::events::scale>(scale_);
-    if (version >= 4) out.send<wl_output::events::name>("i4-0");
+    if (version >= 4) out.send<wl_output::events::name>(o.name);
     if (version >= 2) out.send<wl_output::events::done>();
 }
 

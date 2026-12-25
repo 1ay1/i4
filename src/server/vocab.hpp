@@ -110,6 +110,10 @@ struct Formats { std::optional<std::vector<link::up::Format>> formats; bool vide
 struct Drop { HeadId head; };
 /// Start a process in the session (answered by ev::Launched).
 struct Spawn { std::string command; };
+/// What can be launched here, for the control peers (i4_control_v1).
+struct Apps { std::vector<link::App> apps; };
+/// Something the person should know, for the control peers.
+struct Notice { std::string text; };
 }  // namespace fx
 
 // The effect rows. Named `do_*` so they can never collide with POSIX
@@ -130,6 +134,8 @@ using do_release = jaal::pure_fx<fx::Release, "i4d.release">;
 using do_formats = jaal::pure_fx<fx::Formats, "i4d.formats">;
 using do_drop = jaal::pure_fx<fx::Drop, "i4d.drop">;
 using do_spawn = jaal::pure_fx<fx::Spawn, "i4d.spawn">;
+using do_apps = jaal::pure_fx<fx::Apps, "i4d.apps">;
+using do_notice = jaal::pure_fx<fx::Notice, "i4d.notice">;
 
 }  // namespace i4::server
 

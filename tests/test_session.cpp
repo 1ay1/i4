@@ -243,6 +243,32 @@ TEST(a_failed_launch_says_so) {
     CHECK(n && n->text == "nosuchapp failed (exit 127)");
 }
 
+TEST(control_peers_hear_apps_and_notices_with_no_head_attached) {
+    // A launcher or a script is a control peer (i4_control_v1): it needs no
+    // head to be told what can be started, or that what it started died.
+    H h;
+    h.send(ev::OutputReady{output()});
+    h.record().clear();
+    h.send(ev::AppsFound{{link::App{"foot", "Foot", "Terminal", "foot", false}}});
+    CHECK(h.effects<do_send>().empty());
+    const auto apps = all<do_apps>(h);
+    CHECK(apps.size() == 1 && apps.at(0).apps.size() == 1 && apps.at(0).apps.front().id == "foot");
+
+    h.send(ev::Launched{LaunchId{1}, "nosuchapp", true});
+    h.send(ev::Exited{LaunchId{1}, false, 127});
+    CHECK(h.effects<do_send>().empty());
+    auto said = all<do_notice>(h);
+    CHECK(said.size() == 1 && said.at(0).text == "nosuchapp failed (exit 127)");
+
+    // With a head attached both hear it, once each.
+    attach(h);
+    h.send(ev::Launched{LaunchId{2}, "other", false});
+    said = h.effects<do_notice>();
+    CHECK(said.size() == 1 && said.at(0).text == "could not start other");
+    const auto sent = h.effects<do_send>();
+    CHECK(std::ranges::count_if(sent, [](const auto& s) { return is<link::down::Notice>(s.message); }) == 1);
+}
+
 TEST(the_cursor_goes_to_every_head_and_to_new_ones_at_once) {
     H h;
     h.send(ev::OutputReady{output()});

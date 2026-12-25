@@ -105,11 +105,13 @@ bool Connection::flush() {
     if (out_.empty() && out_fds_.empty()) return true;
     if (fd_ < 0) return false;
 
-    std::size_t sent_words = 0;
-    while (sent_words < out_.size()) {
+    // In bytes: a full socket can take part of a word.
+    const auto total = out_.size() * sizeof(wire::word);
+    std::size_t sent = 0;
+    while (sent < total) {
         iovec iov{};
-        iov.iov_base = out_.data() + sent_words;
-        iov.iov_len = (out_.size() - sent_words) * sizeof(wire::word);
+        iov.iov_base = reinterpret_cast<char*>(out_.data()) + sent;
+        iov.iov_len = total - sent;
 
         msghdr msg{};
         msg.msg_iov = &iov;
@@ -146,7 +148,7 @@ bool Connection::flush() {
         for (std::size_t i = 0; i < nfds; ++i) ::close(out_fds_[i]);
         out_fds_.erase(out_fds_.begin(), out_fds_.begin() + static_cast<long>(nfds));
 
-        sent_words += static_cast<std::size_t>(n) / sizeof(wire::word);
+        sent += static_cast<std::size_t>(n);
     }
 
     out_.clear();

@@ -28,6 +28,7 @@ constexpr std::uint64_t kUdp = 3;
 constexpr std::uint64_t kHeadBase = 1u << 16;     // + head id
 constexpr std::uint64_t kLaunchBase = 1u << 20;   // + launch id
 constexpr std::uint64_t kWaylandBase = 1u << 24;  // + i4::wl's key
+constexpr std::uint64_t kPeersBase = 1ull << 40;  // + i4::wl's key, on the peers' socket
 
 }  // namespace
 
@@ -56,11 +57,16 @@ Host::Host(Options options, transport::Fd link_listener)
         else
             std::fprintf(stderr, "i4d: no UDP on %s: frames go over TCP\n", options_.remote.c_str());
     }
-    display_.on_client_created([this](srv::Client& c) { greet(c); });
+    display_.on_client_created([this](srv::Client& c) { greet(display_, c, &Host::forget); });
     publish_globals();
+    peers_.on_client_created([this](srv::Client& c) { greet(peers_, c, &Host::forget_peer); });
+    publish_peer_globals();
 }
 
-Host::~Host() { display_.destroy_clients(); }
+Host::~Host() {
+    peers_.destroy_clients();
+    display_.destroy_clients();
+}
 
 void Host::start() {
     // Every fd the display opens (listen socket, each client) is one jaal
@@ -69,6 +75,10 @@ void Host::start() {
         if (auto r = watch_(w.fd, jaal::interest::read, kWaylandBase + w.key)) wayland_.emplace(w.key, std::move(*r));
     });
     display_.on_unwatch([this](std::uint64_t key) { wayland_.erase(key); });
+    peers_.on_watch([this](srv::Display::Watch w) {
+        if (auto r = watch_(w.fd, jaal::interest::read, kPeersBase + w.key)) peer_regs_.emplace(w.key, std::move(*r));
+    });
+    peers_.on_unwatch([this](std::uint64_t key) { peer_regs_.erase(key); });
     if (listener_)
         if (auto r = watch_(listener_.get(), jaal::interest::read, kListener)) listener_reg_.emplace(std::move(*r));
     if (remote_listener_)
@@ -83,6 +93,7 @@ void Host::start() {
 void Host::release() {
     heads_.clear();
     wayland_.clear();
+    peer_regs_.clear();
     listener_reg_.reset();
     remote_listener_reg_.reset();
     udp_reg_.reset();
@@ -98,7 +109,10 @@ void Host::ready(const jaal::readiness& r) {
         auto what = srv::Ready::readable;
         if (r.hangup) what = what | srv::Ready::hangup;
         if (r.error) what = what | srv::Ready::error;
-        display_.ready(r.token - kWaylandBase, what);
+        if (r.token >= kPeersBase)
+            peers_.ready(r.token - kPeersBase, what);
+        else
+            display_.ready(r.token - kWaylandBase, what);
     } else if (r.token >= kLaunchBase) {
         reap(LaunchId{static_cast<std::uint32_t>(r.token - kLaunchBase)});
     } else if (r.token >= kHeadBase) {
@@ -130,6 +144,9 @@ void Host::ready(const jaal::readiness& r) {
 
 void Host::flush() {
     display_.flush_clients();
+    peers_.flush_clients();
+    // Clients have now been sent everything applied so far.
+    for (auto& [id, h] : heads_) h.input_flushed = h.next_input - 1;
     std::vector<HeadId> ids;
     for (const auto& [id, h] : heads_) ids.push_back(id);
     for (auto id : ids) {
@@ -138,7 +155,8 @@ void Host::flush() {
         if (auto it = heads_.find(id); it != heads_.end() && !it->second.behind.empty() &&
                                        it->second.channel.unsent() < kBacklog) {
             const auto behind = std::exchange(it->second.behind, {});
-            for (auto w : behind) share_remote(id, it->second, w);
+            for (auto w : behind)
+                if (!share_remote(id, it->second, w)) break;  // gone, and `it` with it
         }
         rewatch(id);
     }
@@ -153,7 +171,7 @@ void Host::accept_head(const transport::Fd& listener, const transport::Key* key)
     next_head_ = next_head_.next();
     if (ch->remote() && !ch->secure() && key == nullptr)
         std::fprintf(stderr, "i4d: head %u connected over the network (unencrypted)\n", id.value);
-    HeadConn h{.channel = std::move(*ch)};
+    HeadConn h{std::move(*ch)};
     if (auto r = watch_(h.channel.fd(), jaal::interest::read, kHeadBase + id.value)) h.reg.emplace(std::move(*r));
     heads_.emplace(id, std::move(h));
     emit(ev::HeadJoined{id});
@@ -205,8 +223,12 @@ void Host::read_head(HeadId id) {
             if (std::getenv("I4D_TRACE") != nullptr)
                 std::fprintf(stderr, "i4d: head %u asked to refresh %s\n", id.value,
                              r->window ? "a window" : "every window");
+            // By id: sending can end the head, and a frame shown can close a window.
+            std::vector<wm::WindowId> stale;
             for (const auto& [w, key] : windows_)
-                if (!r->window || *r->window == w) share_remote(id, h, w);
+                if (!r->window || *r->window == w) stale.push_back(w);
+            for (auto w : stale)
+                if (!share_remote(id, h, w)) return;
             continue;
         }
         if (auto* s = std::get_if<link::up::Sequenced>(&*up)) {
@@ -214,6 +236,10 @@ void Host::read_head(HeadId id) {
             if (!heads_.contains(id)) return;
             continue;
         }
+        // Input that came bare (a head on this machine) is numbered here as
+        // the head numbers it: by counting.
+        if (std::visit([]<class T>(const T& x) { return requires { link::up::Sequenced{0, x}; }; }, *up))
+            ++it->second.next_input;
         emit(ev::HeadSaid{id, std::move(*up)});
         if (!heads_.contains(id)) return;  // the program dropped it
     }
@@ -285,18 +311,22 @@ void Host::handle(const fx::Share& e) {
         });
     if (!ok) return;
 
-    const auto bytes = link::encode(link::Down{c});
+    const auto bytes_for = [&](HeadId id) {
+        if (auto in = s->toplevel->inputs.find(id); in != s->toplevel->inputs.end()) c.input = in->second;
+        else c.input = 0;
+        return link::encode(link::Down{c});
+    };
     for (auto id : e.to) {
         auto it = heads_.find(id);
         if (it == heads_.end()) continue;
         if (it->second.channel.remote()) {
-            share_remote(id, it->second, e.window);
+            (void)share_remote(id, it->second, e.window);  // `it` is not used again
             continue;
         }
         std::vector<transport::Fd> owned;
         for (int fd : fds) owned.push_back(dup(fd));
         if (std::ranges::any_of(owned, [](const auto& f) { return !f.valid(); })) continue;
-        (void)it->second.channel.send(bytes, std::move(owned));
+        (void)it->second.channel.send(bytes_for(id), std::move(owned));
     }
 }
 
@@ -399,22 +429,31 @@ void Host::sequenced(HeadId id, HeadConn& h, link::up::Sequenced s) {
     }
 }
 
-void Host::share_remote(HeadId id, HeadConn& h, wm::WindowId window) {
+bool Host::share_remote(HeadId id, HeadConn& h, wm::WindowId window) {
     auto* s = surface(window);
-    if (!s || !s->toplevel || !s->content) return;
+    if (!s || !s->toplevel || !s->content) return true;
     if (!h.udp_peer && h.channel.unsent() >= kBacklog) {
         h.behind.insert(window);
-        return;
+        return true;
     }
     auto b = buffers_.find({s->client, *s->content});
-    if (b == buffers_.end()) return;
+    if (b == buffers_.end()) return true;
     const auto gen = s->toplevel->generation;
+    const auto commit = s->content_commit;
+    // The rows to read: what the client damaged since the frame this head
+    // holds (I4D_NO_DAMAGE=1 reads every row, for a client suspected of
+    // changing more than it says).
+    std::optional<std::vector<remote::Rect>> damage;
+    if (static const bool whole = std::getenv("I4D_NO_DAMAGE") != nullptr; !whole)
+        if (auto at = h.seen.find(window); at != h.seen.end()) damage = s->damage.since(at->second, s->content_commit);
+    const auto damaged = damage ? std::optional<std::span<const remote::Rect>>{*damage} : std::nullopt;
     const auto t0 = std::chrono::steady_clock::now();
     std::optional<link::down::Encoded> enc;
     std::optional<link::down::Video> video;
     bool nothing_changed = false;
     bool shadowed = false;  // the CPU tile path made this frame: h.shadow is what the head holds
     link::down::Content c{window, gen, {}, link::down::ShmLayout{}};
+    if (auto in = s->toplevel->inputs.find(id); in != s->toplevel->inputs.end()) c.input = in->second;
     match(
         b->second,
         [&](const ShmBuffer& buf) {
@@ -423,8 +462,8 @@ void Host::share_remote(HeadId id, HeadConn& h, wm::WindowId window) {
             const Mapped m{buf.pool->fd.get(), file_size(buf.pool->fd.get())};
             c.size = {buf.width, buf.height};
             shadowed = true;
-            enc = remote::encode(h.shadow[window],
-                                 {m.bytes(), buf.width, buf.height, buf.offset, buf.stride, buf.format == F::argb8888});
+            enc = remote::encode(h.shadow[window], {m.bytes(), buf.width, buf.height, buf.offset, buf.stride,
+                                                    buf.format == F::argb8888, damaged});
         },
         [&](const DmabufBuffer& buf) {
             if (h.video && encoder_.available()) {
@@ -523,7 +562,7 @@ void Host::share_remote(HeadId id, HeadConn& h, wm::WindowId window) {
             c.size = {buf.width, buf.height};
             shadowed = true;
             enc = remote::encode(h.shadow[window], {m.bytes(), buf.width, buf.height, static_cast<std::int32_t>(p.offset),
-                                                    static_cast<std::int32_t>(p.stride), buf.fourcc == ar24});
+                                                    static_cast<std::int32_t>(p.stride), buf.fourcc == ar24, damaged});
             sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
             (void)::ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
         });
@@ -535,11 +574,11 @@ void Host::share_remote(HeadId id, HeadConn& h, wm::WindowId window) {
         c.layout = std::move(*video);
         if (!send_frame(h, window, link::encode(link::Down{c}))) {
             drop_head(id);
-            return;
+            return false;
         }
         emit(ev::HeadSaid{id, link::up::Released{window, gen}});
         emit(ev::HeadSaid{id, link::up::Shown{window, gen}});
-        return;
+        return heads_.contains(id);
     }
     if (!enc) {
         // Could not be read or encoded (or the client damaged nothing): the
@@ -548,8 +587,10 @@ void Host::share_remote(HeadId id, HeadConn& h, wm::WindowId window) {
         (void)nothing_changed;
         emit(ev::HeadSaid{id, link::up::Released{window, gen}});
         emit(ev::HeadSaid{id, link::up::Shown{window, gen}});
-        return;
+        return heads_.contains(id);
     }
+    // The shadow is this commit now: damage counts from here.
+    if (shadowed) h.seen[window] = commit;
     // I4D_VERIFY on the CPU tile path: the shadow is exactly what the head
     // should now hold (B,G,R per pixel; see I4_HEAD_VERIFY).
     if (static const bool verify = std::getenv("I4D_VERIFY") != nullptr; verify && shadowed)
@@ -565,21 +606,23 @@ void Host::share_remote(HeadId id, HeadConn& h, wm::WindowId window) {
                          static_cast<unsigned long long>(gen), static_cast<unsigned long long>(hash));
         }
     if (static const bool trace = std::getenv("I4D_TRACE") != nullptr; trace)
-        std::fprintf(stderr, "i4d: remote encode %dx%d  %zu tiles  %zu bytes  %.3f ms\n", c.size.width, c.size.height,
-                     enc->tiles.size(), enc->data.size(),
-                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        std::fprintf(stderr, "i4d: remote encode %dx%d  %zu tiles  %zu bytes  %.3f ms  (%s)\n", c.size.width,
+                     c.size.height, enc->tiles.size(), enc->data.size(),
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+                     !shadowed ? "read off the GPU" : damage ? "damaged rows read" : "every row read");
     const bool nothing = enc->tiles.empty();
     if (!nothing) {
         c.layout = std::move(*enc);
         if (!send_frame(h, window, link::encode(link::Down{c}))) {
             drop_head(id);
-            return;
+            return false;
         }
     }
     // The pixels are ours now and on their way: the buffer goes back to the
     // client and its frame callback fires, without waiting a round trip.
     emit(ev::HeadSaid{id, link::up::Released{window, gen}});
     emit(ev::HeadSaid{id, link::up::Shown{window, gen}});
+    return heads_.contains(id);
 }
 
 Event Host::handle(const fx::Spawn& e) {

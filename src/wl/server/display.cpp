@@ -144,11 +144,14 @@ bool Client::flush() {
     if (out_.empty() && out_fds_.empty()) return true;
     if (fd_ < 0) return false;
 
-    std::size_t sent = 0;
-    while (sent < out_.size()) {
+    // Counted in bytes, and kept across calls: a full socket takes part of
+    // the queue (not always whole words), and the rest must follow it, not
+    // the whole queue again.
+    const auto bytes = [&] { return out_.size() * sizeof(wire::word); };
+    while (out_sent_ < bytes()) {
         iovec iov{};
-        iov.iov_base = out_.data() + sent;
-        iov.iov_len = (out_.size() - sent) * sizeof(wire::word);
+        iov.iov_base = reinterpret_cast<char*>(out_.data()) + out_sent_;
+        iov.iov_len = bytes() - out_sent_;
 
         msghdr msg{};
         msg.msg_iov = &iov;
@@ -172,14 +175,19 @@ bool Client::flush() {
         } while (n < 0 && errno == EINTR);
 
         if (n < 0) {
-            if (errno == EAGAIN) return true;  // try again on the next flush
-            return false;
+            if (errno != EAGAIN) return false;
+            // Try again on the next flush, from where this one stopped.
+            const auto words = out_sent_ / sizeof(wire::word);
+            out_.erase(out_.begin(), out_.begin() + static_cast<long>(words));
+            out_sent_ -= words * sizeof(wire::word);
+            return true;
         }
         for (std::size_t i = 0; i < nfds; ++i) ::close(out_fds_[i]);
         out_fds_.erase(out_fds_.begin(), out_fds_.begin() + static_cast<long>(nfds));
-        sent += static_cast<std::size_t>(n) / sizeof(wire::word);
+        out_sent_ += static_cast<std::size_t>(n);
     }
     out_.clear();
+    out_sent_ = 0;
     return true;
 }
 

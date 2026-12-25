@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <map>
 #include <optional>
 #include <set>
@@ -65,7 +66,14 @@ public:
     template <class Cx>
     void attach(Cx& cx) {
         widen_ = [&cx](const mayag::window_events& e) -> std::size_t {
-            return std::visit([&](const auto& x) { return cx.emit(Events{x}); }, e);
+            // What mayag's window says that the head has no use for (a file
+            // dropped, a key let go: the session hears keys raw) stops here.
+            return std::visit(
+                [&](const auto& x) -> std::size_t {
+                    if constexpr (std::is_constructible_v<Events, decltype(x)>) return cx.emit(Events{x});
+                    else return 0;
+                },
+                e);
         };
         stop_ = [&cx](int code) { cx.stop(code); };
         watch_ = [&cx](int fd, jaal::interest what, std::uint64_t token) { return cx.watch(fd, what, token); };
@@ -380,9 +388,19 @@ public:
             }
             // The client answered: the next frame drawn shows it, and its
             // presentation closes the key's input-to-photon measurement.
-            if (answer_due_ && std::holds_alternative<link::down::Content>(h.message)) {
-                if constexpr (requires { native_.mark_input(0.0); }) native_.mark_input(*answer_due_);
-                answer_due_.reset();
+            // Exactly: this frame was committed after the client had been
+            // sent every press up to c->input, and the newest of those is
+            // the one it is timed from (an older one may be a Shift that
+            // drew nothing).
+            if (c) {
+                std::optional<double> down;
+                while (!presses_.empty() && presses_.front().first <= c->input) {
+                    down = presses_.front().second;
+                    presses_.pop_front();
+                }
+                if (down) {
+                    if constexpr (requires { native_.mark_input(0.0); }) native_.mark_input(*down);
+                }
             }
             emit_(std::move(h));
         }
@@ -505,37 +523,45 @@ public:
         }
     }
     void handle(const Say& s) {
+        const auto n = send_up(s.message);
         if (const auto* k = std::get_if<link::up::Key>(&s.message); k && k->pressed) {
             if (trace_ && !last_key_) last_key_ = std::chrono::steady_clock::now();
             // This press went to a client (a binding's never does): time its
             // answer from when the key went down, by the kernel's clock.
-            if (key_down_at_ && (!answer_due_ || *key_down_at_ < *answer_due_)) answer_due_ = key_down_at_;
+            if (key_down_at_) pressed(n, *key_down_at_);
         }
-        send_up(s.message);
     }
 
-    /// Up a message goes. Input to a session across a network goes numbered,
+    /// Input `n` was a press at `at` (s): its answer is the first frame
+    /// whose `input` reaches n.
+    void pressed(std::uint64_t n, double at) {
+        if (presses_.size() >= 256) presses_.pop_front();  // a client that never draws
+        presses_.emplace_back(n, at);
+    }
+
+    /// Up a message goes. Input is numbered (link::down::Content::input
+    /// answers in these numbers); the number is returned, 0 for anything
+    /// else. Input to a session across a network also travels numbered,
     /// by datagram twice (a lost one costs nothing, and none waits behind a
     /// TCP retransmission) and on the link (reliable, ordered: the session
     /// applies whichever copy is first). Everything else: the link.
-    void send_up(const link::Up& m) {
-        if (udp_ && udp_session_) {
-            std::optional<link::up::Sequenced> s;
-            std::visit(
-                [&]<class T>(const T& x) {
-                    if constexpr (requires { link::up::Sequenced{0, x}; }) s = link::up::Sequenced{++input_seq_, x};
-                },
-                m);
-            if (s) {
-                const auto bytes = link::encode(link::Up{*s});
-                const auto d = udp_session_->seal(bytes);
-                (void)udp_->send(d);
-                (void)udp_->send(udp_session_->seal(bytes));
-                (void)link_.send(bytes);
-                return;
-            }
+    std::uint64_t send_up(const link::Up& m) {
+        std::optional<link::up::Sequenced> s;
+        std::visit(
+            [&]<class T>(const T& x) {
+                if constexpr (requires { link::up::Sequenced{0, x}; }) s = link::up::Sequenced{++input_seq_, x};
+            },
+            m);
+        if (s && udp_ && udp_session_) {
+            const auto bytes = link::encode(link::Up{*s});
+            const auto d = udp_session_->seal(bytes);
+            (void)udp_->send(d);
+            (void)udp_->send(udp_session_->seal(bytes));
+            (void)link_.send(bytes);
+            return s->seq;
         }
         (void)link_.send(link::encode(m));
+        return s ? s->seq : 0;
     }
 
     /// I4_HEAD_PROBE=MS: every MS ms, type 'a' (press + release) into the
@@ -557,7 +583,7 @@ public:
         if (scroll) {
             // The wheel goes to the window under the pointer: put it in the
             // middle of the screen (where a lone window is), once.
-            if (!probe_pointed_) send_up(link::Up{link::up::Motion{{400, 300}}});
+            if (!probe_pointed_) (void)send_up(link::Up{link::up::Motion{{400, 300}}});
             probe_pointed_ = true;
             // Three wheel notches down then back up, alternating: a page
             // that can scroll both ways forever.
@@ -566,14 +592,14 @@ public:
             s.dy = (probe_flip_ ? -1 : 1) * 3 * 15 * 256;  // 3 x 15 px
             s.dy120 = (probe_flip_ ? -1 : 1) * 3 * 120;
             probe_flip_ = !probe_flip_;
-            send_up(link::Up{s});
+            pressed(send_up(link::Up{s}), std::chrono::duration<double>(now.time_since_epoch()).count());
         } else {
-            send_up(link::Up{link::up::Key{kKeyA, true, {}}});
-            send_up(link::Up{link::up::Key{kKeyA, false, {}}});
+            pressed(send_up(link::Up{link::up::Key{kKeyA, true, {}}}),
+                    std::chrono::duration<double>(now.time_since_epoch()).count());
+            (void)send_up(link::Up{link::up::Key{kKeyA, false, {}}});
         }
         probe_sent_ = now;
         probe_answered_ = false;
-        answer_due_ = std::chrono::duration<double>(now.time_since_epoch()).count();
     }
 
     [[nodiscard]] Window& window() { return window_; }
@@ -676,6 +702,7 @@ private:
     /// ours. A member, because the window keeps a reference to its context
     /// (it captures it in lambdas it calls later) for as long as it runs.
     struct Narrow {
+        using reactor = jaal::platform::native_reactor;
         Host* h;
         std::size_t emit(const mayag::window_events& e) { return h->widen_(e); }
         void stop(int code) { h->stop_(code); }
@@ -809,8 +836,8 @@ private:
     bool probe_answered_ = true;
     bool probe_flip_ = false;
     bool probe_pointed_ = false;
-    std::uint64_t input_seq_ = 0;  // up::Sequenced numbers sent
-    std::optional<double> answer_due_;   // the oldest press sent to a client and not yet answered
+    std::uint64_t input_seq_ = 0;  // inputs sent: each one's number
+    std::deque<std::pair<std::uint64_t, double>> presses_;  // (input number, key down (s)) not yet answered by a frame
     std::vector<double> photon_;          // key -> photon samples (ms)
     struct Imported {
         std::uint64_t buffer;   // the client's buffer (DmabufLayout::buffer)

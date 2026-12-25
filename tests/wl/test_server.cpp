@@ -11,6 +11,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <string>
 #include <vector>
@@ -482,6 +483,59 @@ static void test_delete_id_only_for_client_ids() {
     if (fd >= 0) ::close(fd);
 }
 
+// ===========================================================================
+// A client that reads slower than the server writes fills its socket: the
+// server's flush then sends part of its queue. What is left must follow, and
+// nothing already sent may go again (a repeated or torn message is a protocol
+// error that kills the client, under exactly the load where it is busiest).
+// ===========================================================================
+static void test_a_slow_client_gets_every_byte_once() {
+    std::printf("a client that reads slowly gets every byte exactly once\n");
+
+    srv::Display display;
+    int sv[2];
+    CHECK(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0);
+    int small = 4096;
+    (void)::setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small));
+    srv::Client* c = display.create_client(sv[0]);
+
+    std::vector<std::uint32_t> want;
+    std::vector<char> got;
+    // An odd size: the reader never frees room on a word boundary.
+    char buf[1021];
+    const auto read = [&] {
+        const ssize_t n = ::recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT);
+        if (n > 0) got.insert(got.end(), buf, buf + n);
+        return n > 0;
+    };
+    std::uint32_t k = 0;
+    bool alive = true;
+    for (int round = 0; round < 200 && alive; ++round) {
+        for (int i = 0; i < 50; ++i) {
+            auto ev = c->event(7, 3);
+            want.insert(want.end(), {7u, (28u << 16) | 3u});
+            for (int j = 0; j < 5; ++j) {
+                ev.encoder().put_u32(k);
+                want.push_back(k++);
+            }
+        }
+        alive = c->flush();
+        (void)read();
+    }
+    CHECK(alive);
+    const auto total = want.size() * sizeof(std::uint32_t);
+    for (int spins = 0; alive && got.size() < total && spins < 100000; ++spins) {
+        alive = c->flush();
+        (void)read();
+    }
+    CHECK(alive);
+    CHECK(!read());  // and nothing after it
+    CHECK(got.size() == total);
+    CHECK(got.size() == total && std::memcmp(got.data(), want.data(), total) == 0);
+    std::printf("  %zu bytes through a %d-byte socket, in order\n", got.size(), small);
+    ::close(sv[1]);
+}
+
 int main() {
     std::printf("i4::wl server conformance\n\n");
     test_client_created_hook();
@@ -494,6 +548,7 @@ int main() {
     test_protocol_error_drops_the_client();
     test_no_event_outruns_the_client();
     test_delete_id_only_for_client_ids();
+    test_a_slow_client_gets_every_byte_once();
     std::printf("\n%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

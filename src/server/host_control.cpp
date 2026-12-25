@@ -1,0 +1,90 @@
+// src/server/host_control.cpp — the peers' socket: i4's own protocols.
+//
+// Beside the socket applications connect to, i4d listens on a second one
+// that they never see, and serves protocols/i4/*.xml there on the Wayland
+// wire (docs/DESIGN.md): a peer is a plain Wayland client. Served so far is
+// i4_control_v1: start a program, list what can be started, hear notices.
+// Until a manager can be a peer, `tell` has nobody to deliver to.
+#include <algorithm>
+
+#include <i4/wl/proto/i4_control_v1.hpp>
+
+#include "host.hpp"
+
+namespace i4::server {
+
+namespace {
+
+using C = wl::proto::i4_control_v1;
+using Control = srv::Resource<C, 1>;
+
+/// A Wayland message is at most this long in every implementation.
+constexpr std::size_t kMessage = 4096;
+
+}  // namespace
+
+void Host::publish_peer_globals() {
+    peers_.add_global<C>(1, [this](srv::Client& c, std::uint32_t v, id_t id) { bind_control(c, v, id); });
+}
+
+void Host::forget_peer(srv::Client& c) {
+    std::erase_if(controls_, [&](const Key& k) { return k.first == &c; });
+    std::erase_if(app_watchers_, [&](const Key& k) { return k.first == &c; });
+}
+
+void Host::bind_control(srv::Client& client, std::uint32_t version, id_t id) {
+    auto l = std::make_shared<srv::RequestListener<C>>();
+    l->on<C::requests::spawn>([this, &client, id](std::uint32_t serial, std::string_view command, std::uint32_t) {
+        const Control r{&client, id};
+        if (command.find_first_not_of(" \t\n") == std::string_view::npos) return r.send<C::events::failed>(serial, "no command");
+        auto answer = handle(fx::Spawn{std::string(command)});
+        const auto& launched = std::get<ev::Launched>(answer);
+        const auto it = launches_.find(launched.launch);
+        if (launched.started && it != launches_.end())
+            r.send<C::events::spawned>(serial, static_cast<std::int32_t>(it->second.process.id()));
+        else
+            r.send<C::events::failed>(serial, "the program could not be started");
+        // The session follows it like any launch: it says so if it dies.
+        emit(std::move(answer));
+    });
+    l->on<C::requests::tell>([&client, id](std::uint32_t serial, std::uint32_t, std::string_view, std::span<const std::byte>) {
+        Control{&client, id}.send<C::events::untold>(serial);
+    });
+    l->on<C::requests::watch_apps>([this, &client, id] {
+        const Key k{&client, id};
+        if (std::ranges::find(app_watchers_, k) != app_watchers_.end()) return;
+        app_watchers_.push_back(k);
+        send_apps(client, id);
+    });
+    l->on<C::requests::destroy>([this, &client, id] {
+        const Key k{&client, id};
+        std::erase(controls_, k);
+        std::erase(app_watchers_, k);
+    });
+    client.bind_resource<C, 1>(id, l, version);
+    controls_.emplace_back(&client, id);
+}
+
+void Host::send_apps(srv::Client& c, id_t control) {
+    if (!apps_) return;  // the first scan is still running: they follow it
+    const Control r{&c, control};
+    for (const auto& a : *apps_) {
+        const auto fixed = a.id.size() + a.name.size() + a.exec.size() + 64;
+        if (fixed > kMessage) continue;
+        const std::string_view comment = fixed + a.comment.size() > kMessage ? std::string_view{} : std::string_view{a.comment};
+        r.send<C::events::app>(a.id, a.name, comment, a.exec, a.terminal ? 1u : 0u);
+    }
+    r.send<C::events::apps_done>();
+}
+
+void Host::handle(const fx::Apps& e) {
+    apps_ = e.apps;
+    for (const auto& [client, id] : app_watchers_) send_apps(*client, id);
+}
+
+void Host::handle(const fx::Notice& e) {
+    const auto text = std::string_view{e.text}.substr(0, kMessage / 2);
+    for (const auto& [client, id] : controls_) Control{client, id}.send<C::events::notice>(text);
+}
+
+}  // namespace i4::server

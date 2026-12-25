@@ -26,17 +26,29 @@ namespace i4::remote {
 struct Canvas {
     std::int32_t width = 0, height = 0;
     std::vector<std::byte> pixels;
+    /// The encoder's: a hash of each row of `pixels`, or empty when not
+    /// known. Whoever writes `pixels` by another way than encode() clears it.
+    std::vector<std::uint64_t> rows = {};
 };
+
+/// A rectangle of a frame: x, y, w, h in its pixels.
+using Rect = std::array<std::int32_t, 4>;
 
 /// Where a frame is in a client's shared memory.
 struct Source {
     std::span<const std::byte> memory;
     std::int32_t width, height, offset, stride;
     bool alpha;
+    /// Everything that differs from the frame the shadow holds lies in
+    /// these (the client's damage, since that frame): no other row is even
+    /// read, so a typed letter costs the rows of the letter. nullopt: not
+    /// known, and the whole frame is read.
+    std::optional<std::span<const Rect>> damage = std::nullopt;
 };
 
 /// The tiles of `src` that differ from `shadow`, encoded, with `shadow`
-/// updated to match. A size change (or an empty shadow) is a keyframe.
+/// updated to match. A size change (or an empty shadow) is a keyframe,
+/// whatever the damage.
 /// A scroll is found and sent as Encoded.scroll (the shadow moved first).
 /// nullopt: `src` does not fit its memory (a client lying about its pool).
 [[nodiscard]] std::optional<link::down::Encoded> encode(Canvas& shadow, const Source& src, std::uint32_t tile = 64,
