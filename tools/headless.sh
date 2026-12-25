@@ -9,7 +9,7 @@
 #
 # sway runs on wlroots' headless backend with a runtime directory of its own;
 # i4d and i4-head run in the same one. Nothing here can reach the session it
-# is started from: no display, no seat, no i3 socket is inherited. Returns
+# is started from: no display, no seat, no i3 socket, no D-Bus bus is inherited. Returns
 # within SECONDS (default 20) plus a 2 s teardown. i4-head's default arguments
 # are --peers; with -n, --peers tcp:..., as if i4d were on another machine.
 # Commands for the script: key, mouse, tree, shot, run (an app in i4d), attach
@@ -74,11 +74,18 @@ until_ok swaymsg -t get_version || { echo "headless: sway did not start"; tail -
 screen=$(cd "$dir" && ls | grep '^wayland-[0-9]*$' | head -1)
 
 # Its apps are given a home of their own too: what is typed here must not end
-# up in anybody's shell history.
+# up in anybody's shell history. It is told of sway, as it would be by a
+# terminal there: what it starts must open in it all the same.
 mkdir "$dir/home"
+# sway's own session bus: what it starts, it starts on sway.
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$dir/bus"
+start bus env HOME="$dir/home" XDG_CURRENT_DESKTOP=sway WAYLAND_DISPLAY="$screen" \
+    dbus-daemon --session --nofork --address="$DBUS_SESSION_BUS_ADDRESS"
+until_ok test -S "$dir/bus" || { echo "headless: no session bus"; cat "$out/bus.log"; exit 1; }
+
 export I4_KEY="$dir/key"
-start i4d env HOME="$dir/home" SHELL=/bin/sh TERMINAL=foot "$bin/i4d" --socket wayland-i4 --link "$dir/i4-link" --key "$I4_KEY" \
-    ${across:+--peers-remote "$across"}
+start i4d env HOME="$dir/home" SHELL=/bin/sh TERMINAL=foot WAYLAND_DISPLAY="$screen" "${I4D:-$bin/i4d}" --socket wayland-i4 \
+    --link "$dir/i4-link" --key "$I4_KEY" ${across:+--peers-remote "$across"}
 until_ok test -S "$dir/i4-peers.wayland-i4" || { echo "headless: i4d did not start"; cat "$out/i4d.log"; exit 1; }
 [ "$*" != --link ] || set -- --link "$dir/i4-link"
 [ $# -gt 0 ] || set -- --peers $across

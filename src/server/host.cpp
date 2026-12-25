@@ -17,8 +17,6 @@
 #include "../remote/frames.hpp"
 #include "i4/base/match.hpp"
 
-extern char** environ;
-
 namespace i4::server {
 
 namespace {
@@ -686,27 +684,11 @@ bool Host::share_remote(HeadId id, HeadConn& h, wm::WindowId window) {
 Event Host::handle(const fx::Spawn& e) {
     // `exec` is a shell command (as in i3), so it runs under sh -c; argv is
     // explicit, never re-parsed. The environment says THIS session is the
-    // display, and nothing else is:
-    //   * WAYLAND_DISPLAY is ours
-    //   * DISPLAY is removed: i4 has no Xwayland yet, and a toolkit that fell
-    //     back to X11 would open on whatever X server the parent knew about,
-    //     on another screen, silently
-    //   * XDG_SESSION_TYPE=wayland, so Chromium/Electron's ozone "auto"
-    //     picks Wayland
+    // display, and nothing else is (surroundings.hpp).
     namespace pf = jaal::platform;
     pf::process_spec spec;
     spec.env_is_complete = true;
-    for (char** env = environ; *env != nullptr; ++env) {
-        const std::string_view kv = *env;
-        const auto eq = kv.find('=');
-        if (eq == std::string_view::npos) continue;
-        const auto key = kv.substr(0, eq);
-        if (key == "DISPLAY" || key == "WAYLAND_DISPLAY" || key == "WAYLAND_SOCKET" || key == "XDG_SESSION_TYPE")
-            continue;
-        spec.env.emplace_back(std::string(key), std::string(kv.substr(eq + 1)));
-    }
-    spec.env.emplace_back("WAYLAND_DISPLAY", options_.wayland_display);
-    spec.env.emplace_back("XDG_SESSION_TYPE", "wayland");
+    spec.env = options_.environment;
     spec.stdin_from = pf::stream_to::null;
     spec.stdout_to = pf::stream_to::inherit;
     spec.stderr_to = pf::stream_to::inherit;

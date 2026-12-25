@@ -296,6 +296,10 @@ WAYLAND_DISPLAY=wayland-i4 alacritty &
 tools/headless.sh <tests/headless/head.sh                  # the same, driven and checked on a compositor nobody sees
 ```
 
+What a session starts opens in it, even if the desktop i4d runs inside has the
+same program open: there, launches get a D-Bus session bus and browser
+profiles of their own (`src/server/surroundings.hpp`; needs `dbus-daemon`).
+
 Requirements: GCC 16 or Clang 23 (C++26 structured-binding packs), and
 CMake 3.29 or newer. `wm` and `link` have no other dependencies. The head
 needs nothing at build time either, because mayag loads Wayland and Vulkan

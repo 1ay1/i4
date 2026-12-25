@@ -21,7 +21,9 @@
 //
 // Until heads report their outputs, the session's one output is given here.
 // Everything the session launches runs with WAYLAND_DISPLAY=<socket> and no
-// DISPLAY (see Host::handle(fx::Spawn)).
+// DISPLAY. Started inside another desktop, i4d also gives them a D-Bus session
+// bus and browser profiles of their own (server/surroundings.hpp): what is
+// opened here opens here, though the other desktop has the same program open.
 
 #include <jaal/jaal.hpp>
 
@@ -29,16 +31,20 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <utility>
 
 #if defined(__linux__)
 #include <sys/resource.h>
 #include <sys/syscall.h>
-#include <unistd.h>
 #endif
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "../server/host.hpp"
 #include "../server/session.hpp"
+#include "../server/surroundings.hpp"
+
+extern char** environ;
 
 namespace {
 
@@ -104,10 +110,18 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "i4d: cannot listen on %s\n", link.c_str());
         return 1;
     }
+    const std::string app_log = std::string(runtime) + "/i4-apps.log";
+    auto environment = server::environment(environ, socket);
+    if (server::inside_another(environ, socket)) {
+        server::own_profiles(environment, socket);
+        if (!server::start_bus(environment, runtime, socket, app_log))
+            std::fprintf(stderr, "i4d: no D-Bus session bus of its own (is dbus-daemon installed?): "
+                                 "programs the desktop has open may open there\n");
+    }
     server::Host host({.keyboard_layout = layout,
                        .output = wm::OutputInfo{"i4-0", {0, 0, width, height}},
-                       .wayland_display = socket,
-                       .app_log = std::string(runtime) + "/i4-apps.log",
+                       .environment = std::move(environment),
+                       .app_log = app_log,
                        .remote = remote,
                        .peers_remote = peers_remote,
                        .remote_key = key},

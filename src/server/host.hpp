@@ -242,8 +242,8 @@ public:
         std::string keyboard_layout = "us";
         /// The session's output, until heads report theirs.
         wm::OutputInfo output{"i4-0", {0, 0, 1920, 1080}};
-        /// WAYLAND_DISPLAY for everything the session launches.
-        std::string wayland_display = "wayland-i4";
+        /// For everything the session launches, and all it gets (surroundings.hpp).
+        std::vector<std::pair<std::string, std::string>> environment;
         /// Where launched apps' stdout/stderr go.
         std::string app_log = "/dev/null";
         /// Heads across a network connect here (tcp:HOST:PORT), if given.

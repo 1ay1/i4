@@ -21,3 +21,10 @@ key -M logo -k Up -m logo; tree 'max[*]$'
 key "echo hi >$dir/typed" -k Return
 says "typing reaches the window" test -s "$dir/typed"
 key -M alt -k F4 -m alt; tree 'min$|foot.[^}]*.[*]$'
+# What the session starts asks this session's bus, not the one outside, and
+# keeps its browser profile here: nothing it opens can open out there.
+key -M logo -k Return -m logo; tree 'foot.*foot.*[*]$'
+key "dbus-send --print-reply --dest=org.freedesktop.DBus / org.freedesktop.DBus.GetId && env >$dir/env" -k Return
+says "launches have a bus of their own, and it answers" grep -q '^DBUS_SESSION_BUS_ADDRESS=.*/i4-bus.wayland-i4$' "$dir/env"
+says "and browser profiles" grep -q '^CHROME_CONFIG_HOME=.*/i4/wayland-i4$' "$dir/env"
+says "and no way out" sh -c "! grep -E '^(DISPLAY|SWAYSOCK|WAYLAND_DISPLAY=$screen)' '$dir/env'"
