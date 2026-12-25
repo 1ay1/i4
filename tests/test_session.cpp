@@ -314,6 +314,34 @@ TEST(a_control_peer_tells_the_window_manager_in_i3s_words) {
     CHECK(sent.size() == 1 && sent.at(0).to == std::vector<HeadId>{head} && applied && !applied->by);
 }
 
+TEST(an_input_device_types_without_being_a_head) {
+    // i4_input_v1: a device joins and types, and never says Hello. It is
+    // shown nothing; what it types is routed as a head's is.
+    H h;
+    h.send(ev::OutputReady{output()});
+    h.send(ev::Mapped{wm::WindowId{1}, app("a")});
+    const HeadId device{7};
+    h.send(ev::HeadJoined{device});
+    h.record().clear();
+
+    h.send(ev::HeadSaid{device, link::up::Keyboard{"its keymap", 40, 300}});
+    const auto layout = all<do_keyboard>(h);
+    CHECK(layout.size() == 1 && layout.at(0).keyboard.keymap == "its keymap" && layout.at(0).keyboard.rate == 40);
+    h.send(ev::HeadSaid{device, link::up::Key{30, true, {}}});
+    auto keys = all<do_key>(h);
+    CHECK(keys.size() == 1 && keys.at(0).code == 30 && keys.at(0).pressed);
+
+    // A frame is committed: the device is not a head to show it to.
+    h.send(ev::Committed{wm::WindowId{1}, 1});
+    CHECK(h.effects<do_share>().empty() && h.effects<do_send>().empty());
+    CHECK(all<do_frames_done>(h).size() == 1);
+
+    // It leaves with the key down: the key is let go.
+    h.send(ev::HeadLeft{device});
+    keys = all<do_key>(h);
+    CHECK(keys.size() == 1 && keys.at(0).code == 30 && !keys.at(0).pressed);
+}
+
 TEST(the_cursor_goes_to_every_head_and_to_new_ones_at_once) {
     H h;
     h.send(ev::OutputReady{output()});

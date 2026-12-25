@@ -58,6 +58,7 @@ std::expected<Keymap, std::string> Keymap::share(xkb_keymap* km, std::string_vie
     Keymap k;
     k.fd_ = std::move(fd);
     k.size_ = static_cast<std::uint32_t>(size);
+    k.text_ = std::string(verbatim);
     k.shift_ = bit(km, XKB_MOD_NAME_SHIFT);
     k.ctrl_ = bit(km, XKB_MOD_NAME_CTRL);
     k.alt_ = bit(km, XKB_MOD_NAME_ALT);
@@ -66,12 +67,18 @@ std::expected<Keymap, std::string> Keymap::share(xkb_keymap* km, std::string_vie
 }
 
 std::expected<Keymap, std::string> Keymap::compile(const std::string& layout) {
+    return compile(Names{{}, {}, layout, {}, {}});
+}
+
+std::expected<Keymap, std::string> Keymap::compile(const Names& n) {
     auto ctx = context();
     if (!ctx) return std::unexpected("xkb: no context");
-    const xkb_rule_names names{nullptr, nullptr, layout.c_str(), nullptr, nullptr};
+    const auto or_default = [](const std::string& s) { return s.empty() ? nullptr : s.c_str(); };
+    const xkb_rule_names names{or_default(n.rules), or_default(n.model), or_default(n.layout), or_default(n.variant),
+                               or_default(n.options)};
     std::unique_ptr<xkb_keymap, KeymapFree> km{
         xkb_keymap_new_from_names(ctx.get(), &names, XKB_KEYMAP_COMPILE_NO_FLAGS)};
-    if (!km) return std::unexpected("xkb: cannot compile layout '" + layout + "'");
+    if (!km) return std::unexpected("xkb: cannot compile layout '" + n.layout + "'");
     return share(km.get(), {});
 }
 

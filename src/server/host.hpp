@@ -344,6 +344,31 @@ private:
     void bind_control(srv::Client& c, std::uint32_t version, id_t id);
     void send_apps(srv::Client& c, id_t control);
     void forget_peer(srv::Client& c);
+
+    // peers: i4_input_v1 (host_input.cpp)
+    void bind_input(srv::Client& c, std::uint32_t version, id_t id);
+    /// An i4_input_device_v1. To the session it is a head that never says
+    /// Hello: it is shown nothing, and what it types is routed as a head's
+    /// is (the keyboard clients have is the last typist's; what it holds is
+    /// let go when it leaves).
+    struct Device {
+        HeadId id;
+        /// The last edge's serial: the next is one more.
+        std::optional<std::uint32_t> serial;
+        /// Its layout and repeat rate; no keymap until it sends one.
+        link::up::Keyboard keyboard;
+        /// keymap_names: the keymap built here, which `mods` are masks in.
+        std::optional<Keymap> named;
+        wm::Mods mods;
+        std::set<std::uint32_t> buttons;
+    };
+    std::map<Key, Device> devices_;
+    /// An edge with this serial: false (and the peer is gone) if out of order.
+    bool edge(const Key& device, std::uint32_t serial);
+    void drop_device(const Key& device);
+    void send_cursor(const Key& device, const link::down::Cursor& c);
+    /// What publish_cursor last said: a new device is told at once.
+    link::down::Cursor cursor_;
     std::map<std::uint64_t, Registration> peer_regs_;
     /// Every bound i4_control_v1, and those that asked for the app list.
     std::vector<Key> controls_, app_watchers_;
@@ -364,7 +389,8 @@ private:
     void bind_data_device_manager(srv::Client& c, std::uint32_t version, id_t id);
     void bind_syncobj(srv::Client& c, std::uint32_t version, id_t id);
     void bind_cursor_shape(srv::Client& c, std::uint32_t version, id_t id);
-    /// The pointer's look, to the session (which dedups and tells heads).
+    /// The pointer's look, to the session (which dedups and tells heads)
+    /// and to every input device.
     void publish_cursor(link::down::Cursor c);
     /// A cursor surface committed: copy its (small) image out and give the
     /// buffer straight back, so a client's cursor never waits on a head.

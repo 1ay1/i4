@@ -2,13 +2,15 @@
 //
 // Beside the socket applications connect to, i4d listens on a second one
 // that they never see, and serves protocols/i4/*.xml there on the Wayland
-// wire (docs/DESIGN.md): a peer is a plain Wayland client. Served so far is
+// wire (docs/DESIGN.md): a peer is a plain Wayland client. Served so far are
+// i4_input_v1 (host_input.cpp) and, here,
 // i4_control_v1: start a program, list what can be started, hear notices,
 // and say something to the window manager. The manager is not a peer yet
 // (it is the session's own, session.cpp), so `tell` is put to that one.
 #include <algorithm>
 
 #include <i4/wl/proto/i4_control_v1.hpp>
+#include <i4/wl/proto/i4_input_v1.hpp>
 
 #include "host.hpp"
 
@@ -28,12 +30,17 @@ constexpr std::size_t kArray = 2048;
 
 void Host::publish_peer_globals() {
     peers_.add_global<C>(1, [this](srv::Client& c, std::uint32_t v, id_t id) { bind_control(c, v, id); });
+    peers_.add_global<wl::proto::i4_input_v1>(1, [this](srv::Client& c, std::uint32_t v, id_t id) { bind_input(c, v, id); });
 }
 
 void Host::forget_peer(srv::Client& c) {
     std::erase_if(controls_, [&](const Key& k) { return k.first == &c; });
     std::erase_if(app_watchers_, [&](const Key& k) { return k.first == &c; });
     std::erase_if(tells_, [&](const auto& t) { return t.second.first.first == &c; });
+    std::vector<Key> gone;
+    for (const auto& [device, d] : devices_)
+        if (device.first == &c) gone.push_back(device);
+    for (const auto& device : gone) drop_device(device);
 }
 
 void Host::bind_control(srv::Client& client, std::uint32_t version, id_t id) {

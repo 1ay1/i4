@@ -1,11 +1,13 @@
 # The i4 link protocol
 
-**Status: `i4_control_v1` is served; the other three are specified, not yet
-served.** These files define the protocol `docs/DESIGN.md` describes. i4d
-serves the control role on its peers' socket (below), and `i4-conform
---control` checks it request by request. For everything else i4d and i4-head
-still speak the older link (`include/i4/link/protocol.hpp`). The build turns
-this XML into C++ types and compiles them with every other protocol.
+**Status: `i4_control_v1` and `i4_input_v1` are served; the manager and the
+presenter are specified, not yet served.** These files define the protocol
+`docs/DESIGN.md` describes. i4d serves the two on its peers' socket (below),
+and `i4-conform --control` and `--input` check them request by request
+against a real i4d. For everything else, and for i4-head's own input, i4d
+and i4-head still speak the older link (`include/i4/link/protocol.hpp`). The
+build turns this XML into C++ types and compiles them with every other
+protocol.
 
 Not yet as the control XML says: no manager can be a peer yet, so `tell`
 for output 0 is answered by the window manager inside i4d and for any other
@@ -21,6 +23,18 @@ That built-in manager's words are i3-msg's, in and out as UTF-8 text:
 | anything else | | `unknown message: NAME` |
 
 `i4-watch --run "CMDS"` is exactly these two, one after the other.
+
+Not yet as the input XML says, each for want of something not built:
+
+- `stamp` is accepted and waited on by nothing (no manager commits, no
+  scene serials yet): input is applied as it arrives.
+- Keys are matched against no manager's bindings; they go to the
+  application with the keyboard.
+- `touch_*`, `text`, `preedit` and `delete_surrounding` reach nobody (i4d
+  has no `wl_touch` or text-input yet). Their serials are counted.
+- Every device is at the session's one output, whatever `get_device` names.
+- `repeat` takes effect with the device's keymap, not alone.
+- `warp` and `text_field` are never sent.
 
 | File | Role | Globals |
 |------|------|---------|

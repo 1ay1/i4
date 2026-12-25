@@ -5,6 +5,7 @@
 //   conform_net.cpp    a link that behaves like a network (delay, jitter, loss)
 //   conform_head.cpp   a head with no screen: types, and times each answer
 //   conform_control.cpp  a control peer: i4_control_v1, request by request
+//   conform_input.cpp  an input peer and an app: i4_input_v1, edge by edge
 //   conform.cpp        runs them against a real i4d and judges the numbers
 //
 // Each is one small translation unit with no jaal program and no mayag, so
@@ -109,5 +110,13 @@ struct Typing {
 /// launchable application must be conform.cpp's. `watch` is an i4-watch to
 /// run as the session's i4-msg (empty: not checked). 0: all as specified.
 [[nodiscard]] int control(const std::string& display, const std::string& watch);
+
+// -- the input peer --------------------------------------------------------------
+
+/// Be an application on `display` and an input peer on i4-peers.<display>
+/// (i4_input_v1), and check that what the peer types and points is what
+/// the application is told, as protocols/i4/i4-input-v1.xml says. The
+/// session must have no other window. 0: all as specified.
+[[nodiscard]] int input(const std::string& display);
 
 }  // namespace i4::conform

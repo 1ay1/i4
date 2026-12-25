@@ -1126,7 +1126,13 @@ void Host::bind_syncobj(srv::Client& client, std::uint32_t version, id_t id) {
 // px square, a few KB), changes rarely, and copying it lets the buffer go
 // back to the client at once instead of across a network round trip.
 
-void Host::publish_cursor(link::down::Cursor c) { emit(ev::CursorChanged{std::move(c)}); }
+void Host::publish_cursor(link::down::Cursor c) {
+    if (c != cursor_) {
+        cursor_ = c;
+        for (const auto& [device, d] : devices_) send_cursor(device, cursor_);
+    }
+    emit(ev::CursorChanged{std::move(c)});
+}
 
 void Host::cursor_committed(Surface& s) {
     // wl_surface.offset moves the image; the hotspot stays on the pointer.
