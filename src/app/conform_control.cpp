@@ -6,6 +6,7 @@
 // what must NOT be there: nothing of i4's on the socket applications use.
 
 #include <poll.h>
+#include <sys/wait.h>
 
 #include <cstdio>
 #include <string>
@@ -54,9 +55,20 @@ bool until(Connection& c, F done, std::chrono::milliseconds patience = std::chro
     return true;
 }
 
+/// What `command` prints (both streams) and how it exits (-1: not at all).
+std::pair<int, std::string> shell(const std::string& command) {
+    std::string said;
+    FILE* p = ::popen((command + " 2>&1").c_str(), "r");
+    if (p == nullptr) return {-1, said};
+    char buf[512];
+    for (std::size_t n; (n = std::fread(buf, 1, sizeof buf, p)) > 0;) said.append(buf, n);
+    const int status = ::pclose(p);
+    return {WIFEXITED(status) ? WEXITSTATUS(status) : -1, said};
+}
+
 }  // namespace
 
-int control(const std::string& display) {
+int control(const std::string& display, const std::string& watch) {
     const std::string peers = "i4-peers." + display;
     std::printf("i4-conform --control: i4_control_v1 on %s\n", peers.c_str());
     failures = 0;
@@ -99,7 +111,8 @@ int control(const std::string& display) {
     int lists = 0;
     std::vector<std::pair<std::uint32_t, std::int32_t>> spawned;
     std::vector<std::pair<std::uint32_t, std::string>> failed;
-    std::vector<std::uint32_t> untold, told;
+    std::vector<std::uint32_t> untold;
+    std::vector<std::pair<std::uint32_t, std::string>> told;
     std::vector<std::string> notices;
     control.on<C::events::app>([&](std::string_view id, std::string_view name, std::string_view comment,
                                    std::string_view command, std::uint32_t terminal) {
@@ -109,7 +122,9 @@ int control(const std::string& display) {
     control.on<C::events::spawned>([&](std::uint32_t serial, std::int32_t pid) { spawned.emplace_back(serial, pid); });
     control.on<C::events::failed>(
         [&](std::uint32_t serial, std::string_view why) { failed.emplace_back(serial, std::string(why)); });
-    control.on<C::events::told>([&](std::uint32_t serial, std::span<const std::byte>) { told.push_back(serial); });
+    control.on<C::events::told>([&](std::uint32_t serial, std::span<const std::byte> body) {
+        told.emplace_back(serial, std::string(reinterpret_cast<const char*>(body.data()), body.size()));
+    });
     control.on<C::events::untold>([&](std::uint32_t serial) { untold.push_back(serial); });
     control.on<C::events::notice>([&](std::string_view text) { notices.emplace_back(text); });
 
@@ -124,16 +139,39 @@ int control(const std::string& display) {
     // spawn: answered with the serial it came with, and a process.
     control.send<C::requests::spawn>(41u, apps.empty() ? std::string_view{"true"} : std::string_view{apps[0].command}, 0u);
     control.send<C::requests::spawn>(42u, "  ", 0u);
-    control.send<C::requests::tell>(43u, 0u, "split", std::span<const std::byte>{});
-    expect(until(*conn, [&] { return !spawned.empty() && !failed.empty() && !untold.empty(); }),
+    // tell: to the window manager, in its words (i3-msg's), answered in
+    // the order asked. An output nobody manages has nobody to tell.
+    const auto bytes = [](std::string_view s) { return std::as_bytes(std::span{s}); };
+    control.send<C::requests::tell>(43u, 7u, "command", bytes("workspace 3"));
+    control.send<C::requests::tell>(44u, 0u, "command", bytes("workspace 3"));
+    control.send<C::requests::tell>(45u, 0u, "get_tree", bytes(""));
+    control.send<C::requests::tell>(46u, 0u, "command", bytes("workspace 3; frobnicate"));
+    expect(until(*conn, [&] { return !spawned.empty() && !failed.empty() && !untold.empty() && told.size() >= 3; }),
            "spawn and tell are each answered");
     expect(spawned.size() == 1 && spawned[0].first == 41 && spawned[0].second > 0, "spawned carries the serial and a pid");
     expect(failed.size() == 1 && failed[0].first == 42 && !failed[0].second.empty(), "an empty command is failed, with a reason");
-    expect(untold.size() == 1 && untold[0] == 43 && told.empty(), "tell with no manager is untold");
+    expect(untold.size() == 1 && untold[0] == 43, "tell for an output with no manager is untold");
+    expect(told.size() == 3 && told[0] == std::pair{44u, std::string{}}, "a command the manager ran is told, with nothing wrong");
+    expect(told.size() == 3 && told[1].first == 45 && told[1].second.find("[3]") != std::string::npos,
+           "get_tree shows what the command did");
+    expect(told.size() == 3 && told[2].first == 46 && told[2].second.starts_with("at "), "a typo is told where it is");
 
     // The program ran and opened no window: the person is told, once.
     expect(until(*conn, [&] { return !notices.empty(); }), "a program that opens nothing is a notice");
     expect(notices.size() == 1 && notices[0].find("true") != std::string::npos, "the notice names the program");
+
+    // i4-msg: i4-watch --run is a control peer and nothing more. It finds
+    // the socket as anything the session starts would (WAYLAND_DISPLAY).
+    if (!watch.empty()) {
+        const auto ran = shell("'" + watch + "' --run 'workspace 5'");
+        expect(ran.first == 0 && ran.second.find("[5]") != std::string::npos,
+               "i4-watch --run tells the commands and prints the tree they left");
+        const auto refused = shell("'" + watch + "' --run 'focus parent'");
+        expect(refused.first == 1 && refused.second.find("1: ") != std::string::npos,
+               "i4-watch --run says what the window manager would not do, and fails");
+        const auto typo = shell("'" + watch + "' --run 'frobnicate'");
+        expect(typo.first == 2 && typo.second.find("at 0") != std::string::npos, "a typo never leaves i4-watch");
+    }
 
     std::printf("i4-conform --control: %s\n", failures == 0 ? "as the protocol says" : "NOT as the protocol says");
     return failures == 0 ? 0 : 1;

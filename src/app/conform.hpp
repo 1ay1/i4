@@ -106,7 +106,8 @@ struct Typing {
 /// Speak i4_control_v1 to the session whose applications connect to
 /// `display` (its peers' socket is i4-peers.<display>), and check every
 /// answer against protocols/i4/i4-control-v1.xml. The session's one
-/// launchable application must be conform.cpp's. 0: all as specified.
-[[nodiscard]] int control(const std::string& display);
+/// launchable application must be conform.cpp's. `watch` is an i4-watch to
+/// run as the session's i4-msg (empty: not checked). 0: all as specified.
+[[nodiscard]] int control(const std::string& display, const std::string& watch);
 
 }  // namespace i4::conform

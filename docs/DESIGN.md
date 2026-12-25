@@ -515,8 +515,10 @@ Each step leaves ctest green and i4-head working.
    it from `wl`, drop the fingerprint. Messages still mean what they mean today.
    Begun: i4d has the second socket (`i4-peers.<display>`, mode 0600, no
    application global on it and no i4 global on the applications') and
-   serves `i4_control_v1` there; `i4-conform --control` is its test. Next:
-   `i4-watch` as a control client, then input, then the presenter.
+   serves `i4_control_v1` there; `i4-conform --control` is its test.
+   `tell` reaches the window manager still inside i4d (its words are
+   i3-msg's: `protocols/i4/README.md`), and `i4-watch --run` is a control
+   client and no longer a head. Next: input, then the presenter.
 4. Split `session.cpp`: scene store in the server, `wm` behind the manager
    interface, first as an in-process peer inside i4d.
 5. Move the manager into i4-head; ship i4-wm; delete `link/predict`; add the

@@ -272,6 +272,7 @@ public:
     Event handle(const fx::Spawn& e);
     void handle(const fx::Apps& e);
     void handle(const fx::Notice& e);
+    void handle(const fx::Told& e);
 
 private:
     /// A protocol object, as (client, object id).
@@ -346,6 +347,10 @@ private:
     std::map<std::uint64_t, Registration> peer_regs_;
     /// Every bound i4_control_v1, and those that asked for the app list.
     std::vector<Key> controls_, app_watchers_;
+    /// tell requests the window manager has not answered: ticket -> who
+    /// asked, and the serial they asked with.
+    std::map<std::uint64_t, std::pair<Key, std::uint32_t>> tells_;
+    std::uint64_t next_tell_ = 0;
     /// What can be launched (fx::Apps); nullopt until the first scan is in.
     std::optional<std::vector<link::App>> apps_;
     void bind_compositor(srv::Client& c, std::uint32_t version, id_t id);

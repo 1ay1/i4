@@ -84,7 +84,7 @@ struct Session {
     using Msg = Event;
     using Cmd = jaal::Cmd<Msg, do_configure, do_close, do_keyboard_focus, do_pointer_at, do_key, do_button, do_send,
                           do_share, do_frames_done, do_release, do_formats, do_drop, do_spawn, do_keyboard,
-                          do_modifiers, do_scroll, do_apps, do_notice>;
+                          do_modifiers, do_scroll, do_apps, do_notice, do_told>;
 
     /// Scan the .desktop files off the loop; they arrive as ev::AppsFound.
     static Cmd init(Model& m);
@@ -101,6 +101,11 @@ struct Session {
     static Cmd update(Model& m, ev::Launched e);
     static Cmd update(Model& m, ev::Exited e);
     static Cmd update(Model& m, ev::CursorChanged e);
+    /// The window manager is still in here, so it is the one told. Its
+    /// words are i3-msg's: "command" (body: i3 commands; answered with
+    /// nothing, or with what was wrong, a line each) and "get_tree"
+    /// (answered with the workspaces in i3's notation).
+    static Cmd update(Model& m, ev::Tell e);
 
     // The host's events are the program's messages, one for one.
     template <class E>

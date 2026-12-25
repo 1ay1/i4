@@ -353,7 +353,11 @@ int main(int argc, char** argv) {
     if (want_control) {
         const auto daemon = start(i4d, keep);
         if (!daemon) return 2;
-        const int r = control(kDisplay);
+        // i4-watch, where i4d is (a build tree, or an install).
+        std::error_code ec;
+        auto watch = (std::filesystem::path(i4d).parent_path() / "i4-watch").string();
+        if (!std::filesystem::exists(watch, ec)) watch.clear();
+        const int r = control(kDisplay, watch);
         if (r != 0) print_file(daemon->dir + "/i4d.log");
         if (keep) std::printf("logs kept in %s\n", daemon->dir.c_str());
         if (r != 0 || !want_latency) return r;

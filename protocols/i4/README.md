@@ -7,9 +7,20 @@ serves the control role on its peers' socket (below), and `i4-conform
 still speak the older link (`include/i4/link/protocol.hpp`). The build turns
 this XML into C++ types and compiles them with every other protocol.
 
-Not yet as the control XML says: `tell` is always answered `untold` (no
-manager can be a peer yet), `spawn` ignores `output`, and the app list is
-scanned once, at start.
+Not yet as the control XML says: no manager can be a peer yet, so `tell`
+for output 0 is answered by the window manager inside i4d and for any other
+output is `untold`; `spawn` ignores `output`; and the app list is scanned
+once, at start.
+
+That built-in manager's words are i3-msg's, in and out as UTF-8 text:
+
+| `name` | `body` | `told` carries |
+|--------|--------|----------------|
+| `command` | i3 commands (`split v; exec foot`) | nothing if all ran; else what was wrong, a line each (`at 13: ...` for a typo, when none ran; `2: ...` for the second command) |
+| `get_tree` | (empty) | every workspace in i3's notation, the focused one in brackets, cut at 2048 bytes |
+| anything else | | `unknown message: NAME` |
+
+`i4-watch --run "CMDS"` is exactly these two, one after the other.
 
 | File | Role | Globals |
 |------|------|---------|

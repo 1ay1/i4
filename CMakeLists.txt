@@ -118,11 +118,11 @@ if(I4_WITH_SESSION)
     add_executable(i4-conform src/app/conform.cpp src/app/conform_echo.cpp src/app/conform_net.cpp
                    src/app/conform_head.cpp src/app/conform_control.cpp)
     target_link_libraries(i4-conform PRIVATE i4_transport i4_remote i4::wl_client i4_warnings)
-    add_dependencies(i4-conform i4d)
+    add_dependencies(i4-conform i4d i4-watch)
 endif()
 
 add_executable(i4-watch src/app/watch.cpp)
-target_link_libraries(i4-watch PRIVATE i4_transport i4_warnings)
+target_link_libraries(i4-watch PRIVATE i4_transport i4::wl_client i4_warnings)
 
 # -- head + preview ---------------------------------------------------------------
 option(I4_WITH_HEAD "Build the mayag head and i4-preview" ON)

@@ -269,6 +269,51 @@ TEST(control_peers_hear_apps_and_notices_with_no_head_attached) {
     CHECK(std::ranges::count_if(sent, [](const auto& s) { return is<link::down::Notice>(s.message); }) == 1);
 }
 
+TEST(a_control_peer_tells_the_window_manager_in_i3s_words) {
+    H h;
+    h.send(ev::OutputReady{output()});
+    h.send(ev::Mapped{wm::WindowId{1}, app("a")});
+    h.send(ev::Mapped{wm::WindowId{2}, app("b")});
+    h.record().clear();
+
+    // With no head attached the command is run all the same, and answered
+    // with nothing: nothing was wrong.
+    h.send(ev::Tell{7, "command", "focus left"});
+    auto told = h.effects<do_told>();
+    CHECK(told.size() == 1 && told.at(0).ticket == 7 && told.at(0).body.empty());
+    const auto focus = all<do_keyboard_focus>(h);
+    CHECK(focus.size() == 1 && focus.at(0).window == wm::WindowId{1});
+
+    h.send(ev::Tell{8, "get_tree", ""});
+    told = all<do_told>(h);
+    CHECK(told.size() == 1 && told.at(0).ticket == 8 && told.at(0).body.find("a*") != std::string::npos &&
+          told.at(0).body.find('b') != std::string::npos);
+
+    // A typo: said where, and none of it is run.
+    h.send(ev::Tell{9, "command", "focus right; frobnicate"});
+    CHECK(h.effects<do_keyboard_focus>().empty());
+    told = all<do_told>(h);
+    CHECK(told.size() == 1 && told.at(0).body.starts_with("at 13: "));
+
+    // A command that cannot be done is named by its place; the rest ran.
+    h.send(ev::Tell{10, "command", "focus right; workspace back_and_forth"});
+    CHECK(h.effects<do_keyboard_focus>().size() == 1);
+    told = all<do_told>(h);
+    CHECK(told.size() == 1 && told.at(0).body == "2: no previous workspace");
+
+    h.send(ev::Tell{11, "dance", ""});
+    told = all<do_told>(h);
+    CHECK(told.size() == 1 && told.at(0).ticket == 11 && told.at(0).body == "unknown message: dance");
+
+    // A head hears of it as a change nobody there asked for.
+    const auto head = attach(h);
+    h.record().clear();
+    h.send(ev::Tell{12, "command", "focus left"});
+    const auto sent = h.effects<do_send>();
+    const auto* applied = sent.empty() ? nullptr : std::get_if<link::down::Applied>(&sent.at(0).message);
+    CHECK(sent.size() == 1 && sent.at(0).to == std::vector<HeadId>{head} && applied && !applied->by);
+}
+
 TEST(the_cursor_goes_to_every_head_and_to_new_ones_at_once) {
     H h;
     h.send(ev::OutputReady{output()});

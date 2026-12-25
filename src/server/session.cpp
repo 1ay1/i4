@@ -52,7 +52,8 @@ void sync(Model& m, std::vector<Cmd>& out) {
 }
 
 /// Apply one event to the truth: broadcast it, carry out its effects, sync.
-void step(Model& m, wm::Event e, std::optional<link::Nonce> by, std::vector<Cmd>& out) {
+/// Returns how each command in it went (wm::ev::Run; nothing otherwise).
+std::vector<wm::Result> step(Model& m, wm::Event e, std::optional<link::Nonce> by, std::vector<Cmd>& out) {
     auto s = m.session.apply(std::move(e), by);
     if (auto to = welcomed(m); !to.empty()) out.push_back(fx::Send{std::move(to), link::Down{std::move(s.broadcast)}});
     for (const auto& effect : s.outcome.effects)
@@ -60,6 +61,17 @@ void step(Model& m, wm::Event e, std::optional<link::Nonce> by, std::vector<Cmd>
             effect, [&](const wm::fx::Spawn& sp) { out.push_back(fx::Spawn{sp.command}); },
             [&](const wm::fx::Close& c) { out.push_back(fx::Close{c.window}); });
     sync(m, out);
+    return std::move(s.outcome.results);
+}
+
+/// Every workspace in i3's notation, the focused one in brackets.
+std::string tree(const wm::State& s) {
+    std::string line;
+    for (const auto& [id, w] : s.workspaces) {
+        const bool focused = s.focus && s.cons.at(*s.focus).workspace == id;
+        line += (focused ? "[" : " ") + w.name + (focused ? "]" : " ") + " " + wm::shape(s, id) + "   ";
+    }
+    return line;
 }
 
 Cmd done(std::vector<Cmd> out) { return out.empty() ? Cmd::none() : Cmd::batch(std::move(out)); }
@@ -237,6 +249,26 @@ Cmd Session::update(Model& m, ev::HeadLeft e) {
         for (const auto& [w, g] : m.generation) out.push_back(fx::Release{w, released_by_all(m, w)});
         offer(m, out);
     }
+    return done(std::move(out));
+}
+
+Cmd Session::update(Model& m, ev::Tell e) {
+    std::vector<Cmd> out;
+    std::string answer;
+    if (e.name == "command") {
+        if (auto script = wm::parse(e.body); !script) {
+            answer = "at " + std::to_string(script.error().offset) + ": " + script.error().message;
+        } else {
+            const auto results = step(m, wm::ev::Run{std::move(*script)}, std::nullopt, out);
+            for (std::size_t i = 0; i < results.size(); ++i)
+                if (!results[i]) answer += (answer.empty() ? "" : "\n") + std::to_string(i + 1) + ": " + results[i].error();
+        }
+    } else if (e.name == "get_tree") {
+        answer = tree(m.session.state());
+    } else {
+        answer = "unknown message: " + e.name;
+    }
+    out.push_back(fx::Told{e.ticket, std::move(answer)});
     return done(std::move(out));
 }
 

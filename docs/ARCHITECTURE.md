@@ -288,7 +288,7 @@ I4_FUZZ_SEEDS=500 ./build/release/tests/test_replica
 ./build/debug/i4d --output 1600x900 &                      # WAYLAND_DISPLAY=wayland-i4
 WAYLAND_DISPLAY=wayland-i4 alacritty &
 ./build/debug/i4-watch                                     # print the tree live
-./build/debug/i4-watch --run "split v; exec kitty"         # i4-msg, over the link
+./build/debug/i4-watch --run "split v; exec kitty"         # i4-msg: i4_control_v1 on i4-peers.wayland-i4
 ```
 
 Requirements: GCC 16 or Clang 23 (C++26 structured-binding packs), and

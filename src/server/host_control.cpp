@@ -3,8 +3,9 @@
 // Beside the socket applications connect to, i4d listens on a second one
 // that they never see, and serves protocols/i4/*.xml there on the Wayland
 // wire (docs/DESIGN.md): a peer is a plain Wayland client. Served so far is
-// i4_control_v1: start a program, list what can be started, hear notices.
-// Until a manager can be a peer, `tell` has nobody to deliver to.
+// i4_control_v1: start a program, list what can be started, hear notices,
+// and say something to the window manager. The manager is not a peer yet
+// (it is the session's own, session.cpp), so `tell` is put to that one.
 #include <algorithm>
 
 #include <i4/wl/proto/i4_control_v1.hpp>
@@ -20,6 +21,8 @@ using Control = srv::Resource<C, 1>;
 
 /// A Wayland message is at most this long in every implementation.
 constexpr std::size_t kMessage = 4096;
+/// And an array argument i4d sends at most this (i4-control-v1.xml).
+constexpr std::size_t kArray = 2048;
 
 }  // namespace
 
@@ -30,6 +33,7 @@ void Host::publish_peer_globals() {
 void Host::forget_peer(srv::Client& c) {
     std::erase_if(controls_, [&](const Key& k) { return k.first == &c; });
     std::erase_if(app_watchers_, [&](const Key& k) { return k.first == &c; });
+    std::erase_if(tells_, [&](const auto& t) { return t.second.first.first == &c; });
 }
 
 void Host::bind_control(srv::Client& client, std::uint32_t version, id_t id) {
@@ -47,9 +51,15 @@ void Host::bind_control(srv::Client& client, std::uint32_t version, id_t id) {
         // The session follows it like any launch: it says so if it dies.
         emit(std::move(answer));
     });
-    l->on<C::requests::tell>([&client, id](std::uint32_t serial, std::uint32_t, std::string_view, std::span<const std::byte>) {
-        Control{&client, id}.send<C::events::untold>(serial);
-    });
+    l->on<C::requests::tell>(
+        [this, &client, id](std::uint32_t serial, std::uint32_t output, std::string_view name, std::span<const std::byte> body) {
+            // Outputs have no session ids yet: only "whoever has the
+            // keyboard" names a manager, and that is the session's own.
+            if (output != 0) return Control{&client, id}.send<C::events::untold>(serial);
+            const auto ticket = ++next_tell_;
+            tells_[ticket] = {Key{&client, id}, serial};
+            emit(ev::Tell{ticket, std::string(name), std::string(reinterpret_cast<const char*>(body.data()), body.size())});
+        });
     l->on<C::requests::watch_apps>([this, &client, id] {
         const Key k{&client, id};
         if (std::ranges::find(app_watchers_, k) != app_watchers_.end()) return;
@@ -60,6 +70,7 @@ void Host::bind_control(srv::Client& client, std::uint32_t version, id_t id) {
         const Key k{&client, id};
         std::erase(controls_, k);
         std::erase(app_watchers_, k);
+        std::erase_if(tells_, [&](const auto& t) { return t.second.first == k; });
     });
     client.bind_resource<C, 1>(id, l, version);
     controls_.emplace_back(&client, id);
@@ -85,6 +96,15 @@ void Host::handle(const fx::Apps& e) {
 void Host::handle(const fx::Notice& e) {
     const auto text = std::string_view{e.text}.substr(0, kMessage / 2);
     for (const auto& [client, id] : controls_) Control{client, id}.send<C::events::notice>(text);
+}
+
+void Host::handle(const fx::Told& e) {
+    const auto it = tells_.find(e.ticket);
+    if (it == tells_.end()) return;  // whoever asked has gone
+    const auto [who, serial] = it->second;
+    tells_.erase(it);
+    const auto body = std::as_bytes(std::span{e.body}).first(std::min(e.body.size(), kArray));
+    Control{who.first, who.second}.send<C::events::told>(serial, body);
 }
 
 }  // namespace i4::server

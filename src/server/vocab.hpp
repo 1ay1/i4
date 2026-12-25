@@ -63,11 +63,15 @@ struct Exited { LaunchId launch; bool signalled; std::int32_t code; };
 /// The client under the pointer changed how the pointer looks (or the
 /// pointer moved to another client / to nothing: the default arrow).
 struct CursorChanged { link::down::Cursor cursor; };
+/// A control peer says something to the window manager (i4_control_v1
+/// tell). `ticket` is the host's name for the question: fx::Told carries it
+/// back.
+struct Tell { std::uint64_t ticket; std::string name; std::string body; };
 }  // namespace ev
 
 using Event = std::variant<ev::OutputReady, ev::Mapped, ev::Retitled, ev::Unmapped, ev::Committed,
                            ev::HeadJoined, ev::HeadSaid, ev::HeadLeft, ev::AppsFound, ev::Launched, ev::Exited,
-                           ev::CursorChanged>;
+                           ev::CursorChanged, ev::Tell>;
 
 // -- effects: program -> host ---------------------------------------------------
 //
@@ -114,6 +118,8 @@ struct Spawn { std::string command; };
 struct Apps { std::vector<link::App> apps; };
 /// Something the person should know, for the control peers.
 struct Notice { std::string text; };
+/// The window manager's answer to ev::Tell.
+struct Told { std::uint64_t ticket; std::string body; };
 }  // namespace fx
 
 // The effect rows. Named `do_*` so they can never collide with POSIX
@@ -136,6 +142,7 @@ using do_drop = jaal::pure_fx<fx::Drop, "i4d.drop">;
 using do_spawn = jaal::pure_fx<fx::Spawn, "i4d.spawn">;
 using do_apps = jaal::pure_fx<fx::Apps, "i4d.apps">;
 using do_notice = jaal::pure_fx<fx::Notice, "i4d.notice">;
+using do_told = jaal::pure_fx<fx::Told, "i4d.told">;
 
 }  // namespace i4::server
 
