@@ -67,4 +67,12 @@ std::string shape(const State& s) {
     return w ? shape(s, *w) : std::string{};
 }
 
+std::string overview(const State& s) {
+    const auto focused = tree::focused_workspace(s);
+    std::string line;
+    for (const auto& [id, w] : s.workspaces)
+        line += (focused == id ? "[" : " ") + w.name + (focused == id ? "]" : " ") + " " + shape(s, id) + "   ";
+    return line;
+}
+
 }  // namespace i4::wm

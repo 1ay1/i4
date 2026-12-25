@@ -29,6 +29,7 @@
 #include "i4/base/id.hpp"
 #include "i4/link/protocol.hpp"
 #include "i4/wm/state.hpp"
+#include "manage.hpp"
 
 namespace i4::server {
 
@@ -43,16 +44,27 @@ namespace ev {
 /// The session's output, as configured (until heads report theirs).
 struct OutputReady { wm::OutputInfo info; };
 /// A toplevel's first commit: the client wants to be a window.
-struct Mapped { wm::WindowId window; wm::WindowInfo info; };
-/// Its title, app id or transient-ness changed.
-struct Retitled { wm::WindowId window; wm::WindowInfo info; };
+struct Mapped { wm::WindowId window; wm::WindowInfo info; Hints hints = {}; };
+/// Its title, app id, transient-ness or a hint changed.
+struct Retitled { wm::WindowId window; wm::WindowInfo info; Hints hints = {}; };
+/// It asks for something (i4_window_v1.ask): to be fullscreen, to be moved.
+struct Asked { wm::WindowId window; std::uint32_t what, value; };
 /// Destroyed, or its client went away.
 struct Unmapped { wm::WindowId window; };
-/// It committed new pixels: content generation `generation`.
-struct Committed { wm::WindowId window; std::uint64_t generation; };
-struct HeadJoined { HeadId head; };
-/// A decoded message from a head (the host refuses undecodable ones).
-struct HeadSaid { HeadId head; link::Up message; };
+/// It committed new pixels: content generation `generation`, of `size`,
+/// drawn knowing fx::Configure number `answers`.
+struct Committed {
+    wm::WindowId window;
+    std::uint64_t generation;
+    Size<space::Desktop> size{};
+    std::uint32_t answers = 0;
+};
+/// `peer`: the connection it is on, for an input device or a presenter.
+struct HeadJoined { HeadId head; PeerId peer{}; };
+/// A decoded message from a head (the host refuses undecodable ones). `time`
+/// is an input's, by the device's clock (0: not known), and `mods` what the
+/// device says is held, for an input that does not carry them.
+struct HeadSaid { HeadId head; link::Up message; std::uint32_t time = 0; wm::Mods mods{}; };
 struct HeadLeft { HeadId head; };
 /// What can be launched here (the .desktop files), scanned off the loop.
 struct AppsFound { std::vector<link::App> apps; };
@@ -66,12 +78,24 @@ struct CursorChanged { link::down::Cursor cursor; };
 /// A control peer says something to the window manager (i4_control_v1
 /// tell). `ticket` is the host's name for the question: fx::Told carries it
 /// back.
-struct Tell { std::uint64_t ticket; std::string name; std::string body; };
+struct Tell { std::uint32_t ticket; std::string name; std::string body; };
+/// A peer bound i4_manager_v1: it may manage, and hears what a manager does.
+struct ManagerJoined { ManagerId manager; PeerId peer; };
+struct ManagerSaid { ManagerId manager; Asking asking; };
+struct ManagerLeft { ManagerId manager; };
+/// fx::ReadKeymap's answer. None: that keymap does not compile.
+struct KeysymsKnown { HeadId head; std::optional<Keysyms> keysyms; };
+/// The manager was given long enough to answer this binding.
+struct HeldLong { std::uint32_t serial; };
+/// Windows were given long enough to draw for this commit, `term` being
+/// which manager's (Session::Model::term).
+struct UnsettledLong { std::uint32_t term, serial; };
 }  // namespace ev
 
 using Event = std::variant<ev::OutputReady, ev::Mapped, ev::Retitled, ev::Unmapped, ev::Committed,
                            ev::HeadJoined, ev::HeadSaid, ev::HeadLeft, ev::AppsFound, ev::Launched, ev::Exited,
-                           ev::CursorChanged, ev::Tell>;
+                           ev::CursorChanged, ev::Tell, ev::Asked, ev::ManagerJoined, ev::ManagerSaid, ev::ManagerLeft,
+                           ev::KeysymsKnown, ev::HeldLong, ev::UnsettledLong>;
 
 // -- effects: program -> host ---------------------------------------------------
 //
@@ -79,8 +103,16 @@ using Event = std::variant<ev::OutputReady, ev::Mapped, ev::Retitled, ev::Unmapp
 // program that asks for an effect the host cannot run does not compile.
 
 namespace fx {
-/// Tell a window its size and whether it is the active one (xdg configure).
-struct Configure { wm::WindowId window; Size<space::Desktop> size; bool activated; };
+/// Tell a window its size (0: its own to choose), whether it is the active
+/// one, and i4_window_v1.states (xdg configure). `number` rises with each:
+/// ev::Committed::answers names the last one the window has acknowledged.
+struct Configure {
+    wm::WindowId window;
+    Size<space::Desktop> size;
+    bool activated;
+    std::uint32_t states = 0;
+    std::uint32_t number = 0;
+};
 /// Ask a window to close (xdg_toplevel.close).
 struct Close { wm::WindowId window; };
 /// Keyboard enter/leave: this window, or none.
@@ -118,17 +150,30 @@ struct Spawn { std::string command; };
 struct Apps { std::vector<link::App> apps; };
 /// Something the person should know, for the control peers.
 struct Notice { std::string text; };
-/// The window manager's answer to ev::Tell.
-struct Told { std::uint64_t ticket; std::string body; };
+/// The window manager's answer to ev::Tell. Not `answered`: there is none.
+struct Told { std::uint32_t ticket; std::string body; bool answered = true; };
+/// To these peers' i4_manager_v1, in order.
+struct Inform { std::vector<ManagerId> to; std::vector<Fact> facts; };
+/// Input is being held back, or no longer: what devices send meanwhile has
+/// reached no client.
+struct Hold { bool on; };
+/// What the keys of this keymap are (none: the session's own). Answered by
+/// ev::KeysymsKnown.
+struct ReadKeymap { HeadId head; std::optional<link::up::Keyboard> keyboard; };
+/// The pointer looks like this whatever is under it
+/// (wp_cursor_shape_device_v1.shape), until a client next says.
+struct Cursor { std::uint32_t shape; };
+/// Heads with a pointer to move: put it here.
+struct Warp { Point<space::Desktop> at; };
+/// What windows are told may usefully be asked for (i4_manager_v1).
+struct Capabilities { std::uint32_t bits; };
 /// A rectangle of pixels on the output: a window's surface, where the
-/// window manager put it (i4_output_v1's node). `border` is the line
-/// around `rect`, in pixels; `focused` says which colour it is.
+/// window manager put it (i4_output_v1's node).
 struct Node {
     wm::WindowId window;
     Rect<space::Desktop> rect;
     bool shown = true;
-    bool focused = false;
-    std::int32_t border = 0;
+    Border border{};
     friend bool operator==(const Node&, const Node&) = default;
 };
 /// Everything a presenter draws, lowest first; then what is hidden but
@@ -158,6 +203,12 @@ using do_apps = jaal::pure_fx<fx::Apps, "i4d.apps">;
 using do_notice = jaal::pure_fx<fx::Notice, "i4d.notice">;
 using do_told = jaal::pure_fx<fx::Told, "i4d.told">;
 using do_scene = jaal::pure_fx<fx::Scene, "i4d.scene">;
+using do_inform = jaal::pure_fx<fx::Inform, "i4d.inform">;
+using do_hold = jaal::pure_fx<fx::Hold, "i4d.hold">;
+using do_read_keymap = jaal::pure_fx<fx::ReadKeymap, "i4d.read_keymap">;
+using do_cursor = jaal::pure_fx<fx::Cursor, "i4d.cursor">;
+using do_warp = jaal::pure_fx<fx::Warp, "i4d.warp">;
+using do_capabilities = jaal::pure_fx<fx::Capabilities, "i4d.capabilities">;
 
 }  // namespace i4::server
 

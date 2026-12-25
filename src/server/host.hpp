@@ -147,6 +147,11 @@ struct Toplevel {
     std::uint32_t version = 1;
     Life life = life::Unmapped{};
     wm::WindowInfo info;
+    Hints hints;
+    /// What it asked for before it was a window (i4_window_v1.ask, value).
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> asked;
+    /// The last fx::Configure number it acknowledged.
+    std::uint32_t acked = 0;
     std::uint64_t generation = 0;
     /// Per head: how far into its input clients had been sent when this
     /// content was committed (link::down::Content::input).
@@ -191,6 +196,7 @@ struct Surface {
         std::vector<id_t> frames;
         std::uint64_t wait = 0;  // the eventfd's loop token, 0 = none
         std::map<HeadId, std::uint64_t> inputs = {};  // as of the commit, not of the acquire
+        std::uint32_t answers = 0;                    // the same: Toplevel::acked
     };
     std::map<std::uint64_t, Staged> staged;
     std::uint64_t commits = 0;        // commits so far
@@ -277,6 +283,13 @@ public:
     void handle(const fx::Notice& e);
     void handle(const fx::Told& e);
     void handle(const fx::Scene& e);
+    void handle(const fx::Inform& e);
+    void handle(const fx::Hold& e);
+    /// Answers with ev::KeysymsKnown.
+    Event handle(const fx::ReadKeymap& e);
+    void handle(const fx::Cursor& e);
+    void handle(const fx::Warp& e);
+    void handle(const fx::Capabilities& e);
 
 private:
     /// A protocol object, as (client, object id).
@@ -370,6 +383,9 @@ private:
         std::set<std::uint32_t> buttons;
     };
     std::map<Key, Device> devices_;
+    /// The session is holding input back (fx::Hold): Device::flushed and
+    /// HeadConn::input_flushed stand still, for it has reached no client.
+    bool holding_ = false;
     /// An edge with this serial: false (and the peer is gone) if out of order.
     bool edge(const Key& device, std::uint32_t serial);
     void drop_device(const Key& device);
@@ -448,14 +464,54 @@ private:
     /// room, and watch for room exactly while something waits.
     void settle_peers();
     void accept_peer();
+
+    // peers: i4_manager_v1 (host_manager.cpp)
+    void bind_manager(srv::Client& c, std::uint32_t version, id_t id);
+    /// The connection `c` is, to the session.
+    PeerId peer_of(srv::Client& c);
+    std::map<srv::Client*, PeerId> peer_ids_;
+    /// An i4_manager_v1, whoever manages.
+    struct Manager {
+        Key object;
+        /// What it said since its last commit, and that commit's serial.
+        std::vector<Saying> pending;
+        std::optional<std::uint32_t> commit;
+        /// Binding ids in use.
+        std::set<std::uint32_t> bound;
+        /// Its i4_manager_output_v1; 0: not sent, or destroyed.
+        id_t output = 0;
+        bool output_sent = false;
+        std::string output_name;
+        /// Each window it was told of: its i4_window_v1 (0: destroyed), and
+        /// what it was told the window says of itself.
+        struct Window {
+            id_t object = 0;
+            std::optional<wm::WindowInfo> info;
+            Hints hints;
+        };
+        std::map<wm::WindowId, Window> windows;
+        std::map<id_t, wm::WindowId> by_object;
+        std::map<id_t, wm::WindowId> decorations;
+    };
+    std::map<ManagerId, Manager> managers_;
+    std::uint32_t next_manager_ = 1, next_peer_ = 1;
+    void inform(Manager& to, const Fact& f);
+    /// Make `window`'s i4_window_v1 for `id`'s manager.
+    void announce(ManagerId id, Manager& to, wm::WindowId window);
+    void drop_manager(ManagerId id);
+    /// What windows are told may be asked for (xdg_toplevel.wm_capabilities).
+    std::uint32_t capabilities_ = kAllCapabilities;
+    void send_capabilities(Surface& s);
+    /// The last keymap read for its keysyms: heads tend to share one.
+    std::optional<std::pair<std::string, Keysyms>> keysyms_;
     std::set<std::uint64_t> peers_writing_;  // keys watched for room
     std::map<std::uint64_t, Registration> peer_regs_;
     /// Every bound i4_control_v1, and those that asked for the app list.
     std::vector<Key> controls_, app_watchers_;
     /// tell requests the window manager has not answered: ticket -> who
     /// asked, and the serial they asked with.
-    std::map<std::uint64_t, std::pair<Key, std::uint32_t>> tells_;
-    std::uint64_t next_tell_ = 0;
+    std::map<std::uint32_t, std::pair<Key, std::uint32_t>> tells_;
+    std::uint32_t next_tell_ = 0;
     /// What can be launched (fx::Apps); nullopt until the first scan is in.
     std::optional<std::vector<link::App>> apps_;
     void bind_compositor(srv::Client& c, std::uint32_t version, id_t id);
@@ -481,7 +537,7 @@ private:
     void supersede(Surface& s, std::uint64_t n);
     /// `buffer` is now the window's content (or none: detached).
     void show(Surface& s, std::optional<id_t> buffer, std::optional<SyncPoint> release,
-              const std::vector<id_t>& frames, std::map<HeadId, std::uint64_t> inputs);
+              const std::vector<id_t>& frames, std::map<HeadId, std::uint64_t> inputs, std::uint32_t answers);
     /// Every head's input_flushed, now: what a commit read now may have seen.
     [[nodiscard]] std::map<HeadId, std::uint64_t> inputs_sent() const;
     /// Loop tokens for acquire waits: [kSyncBase, kSyncBase + kSyncSpan),

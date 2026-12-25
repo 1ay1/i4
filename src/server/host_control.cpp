@@ -3,14 +3,15 @@
 // Beside the socket applications connect to, i4d listens on a second one
 // that they never see, and serves protocols/i4/*.xml there on the Wayland
 // wire (docs/DESIGN.md): a peer is a plain Wayland client. Served so far are
-// i4_input_v1 (host_input.cpp), i4_presenter_v1 (host_presenter.cpp) and, here,
-// i4_control_v1: start a program, list what can be started, hear notices,
-// and say something to the window manager. The manager is not a peer yet
-// (it is the session's own, session.cpp), so `tell` is put to that one.
+// i4_input_v1 (host_input.cpp), i4_presenter_v1 (host_presenter.cpp),
+// i4_manager_v1 (host_manager.cpp) and, here, i4_control_v1: start a program,
+// list what can be started, hear notices, and say something to the window
+// manager, whichever it is.
 #include <algorithm>
 
 #include <i4/wl/proto/i4_control_v1.hpp>
 #include <i4/wl/proto/i4_input_v1.hpp>
+#include <i4/wl/proto/i4_manager_v1.hpp>
 #include <i4/wl/proto/i4_presenter_v1.hpp>
 
 #include "host.hpp"
@@ -34,6 +35,7 @@ void Host::publish_peer_globals() {
     peers_.add_global<wl::proto::i4_input_v1>(1, [this](srv::Client& c, std::uint32_t v, id_t id) { bind_input(c, v, id); });
     peers_.add_global<wl::proto::i4_presenter_v1>(
         1, [this](srv::Client& c, std::uint32_t v, id_t id) { bind_presenter(c, v, id); });
+    peers_.add_global<wl::proto::i4_manager_v1>(1, [this](srv::Client& c, std::uint32_t v, id_t id) { bind_manager(c, v, id); });
 }
 
 void Host::forget_peer(srv::Client& c) {
@@ -48,6 +50,11 @@ void Host::forget_peer(srv::Client& c) {
     for (const auto& [output, o] : presenters_)
         if (output.first == &c) gone.push_back(output);
     for (const auto& output : gone) drop_output(output);
+    std::vector<ManagerId> managers;
+    for (const auto& [id, m] : managers_)
+        if (m.object.first == &c) managers.push_back(id);
+    for (const auto id : managers) drop_manager(id);
+    peer_ids_.erase(&c);
 }
 
 void Host::bind_control(srv::Client& client, std::uint32_t version, id_t id) {
@@ -114,6 +121,7 @@ void Host::handle(const fx::Told& e) {
     if (it == tells_.end()) return;  // whoever asked has gone
     const auto [who, serial] = it->second;
     tells_.erase(it);
+    if (!e.answered) return Control{who.first, who.second}.send<C::events::untold>(serial);
     const auto body = std::as_bytes(std::span{e.body}).first(std::min(e.body.size(), kArray));
     Control{who.first, who.second}.send<C::events::told>(serial, body);
 }

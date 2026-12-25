@@ -1,23 +1,28 @@
 # The i4 link protocol
 
-**Status: `i4_control_v1`, `i4_input_v1` and `i4_presenter_v1` are served
-(the presenter with the raw, tiles and buffer encodings, no video yet); the
-manager is specified, not yet served.** These files define the protocol
+**Status: all four roles are served** (the presenter with the raw, tiles and
+buffer encodings, no video yet). These files define the protocol
 `docs/DESIGN.md` describes.
-i4d serves the three on its peers' socket (below), and with `--peers-remote
+i4d serves them on its peers' socket (below), and with `--peers-remote
 tcp:HOST:PORT` across a network, in the control and blob lanes over TCP; no
-datagram lane yet. `i4-conform --control`, `--input` and `--presenter`
-check them request by request against a real i4d, the last two over the
+datagram lane yet. `i4-conform --control`, `--input`, `--presenter` and
+`--manager` check them against a real i4d, the last three over the
 network too (`--across`). i4-head does not use them yet: it and i4d still speak
 the older link (`include/i4/link/protocol.hpp`). The
 build turns this XML into C++ types and compiles them with every other
 protocol.
 
-Not yet as the control XML says: no manager can be a peer yet, so `tell`
-is answered by the window manager inside i4d, and never `untold`; `spawn`
-ignores `output`; and the app list is scanned once, at start.
+Until a peer claims the session, a window manager inside i4d arranges it: an
+i3, whose tree i4-head holds a replica of. `holder` calls it `none`, so a
+plain `claim` takes over from it, unless somebody is at an i4-head: then it
+is `other`, and is taken over with `claim(replace)`. A chord given at an
+i4-head takes the session back. When a managing peer leaves, the one inside
+goes on if there is an i4-head, and otherwise nobody manages.
 
-That built-in manager's words are i3-msg's, in and out as UTF-8 text:
+Not yet as the control XML says: `spawn` ignores `output`; and the app list
+is scanned once, at start.
+
+The words of the one inside i4d are i3-msg's, in and out as UTF-8 text:
 
 | `name` | `body` | `told` carries |
 |--------|--------|----------------|
@@ -27,17 +32,27 @@ That built-in manager's words are i3-msg's, in and out as UTF-8 text:
 
 `i4-watch --run "CMDS"` is exactly these two, one after the other.
 
+Not yet as the manager XML says, each for want of something not built:
+
+- The session has one output, which every presenter and head shows. It is
+  the one `output` a manager is told of, and `local` is never sent.
+- Decorations are accepted and drawn by nobody. `decoration` does nothing
+  and `decoration_hint` is never sent: every window is told to draw none.
+- `hide(cold)` is `hide(warm)`, and neither slows a window down.
+- `origin` and `asks(attention)` are never sent, and `keyboard` is only ever
+  `window` or `none` (there are no layer surfaces).
+- `binding` names keys typed on an i4-head too, but what that head's own
+  bindings take never reaches a peer that manages.
+
 Not yet as the input XML says, each for want of something not built:
 
-- `stamp` is accepted and waited on by nothing (no manager commits, no
-  scene serials yet): input is applied as it arrives.
-- Keys are matched against no manager's bindings; they go to the
-  application with the keyboard.
+- `stamp` is accepted and waits for nothing. In one ordered lane a commit
+  arrives before the input stamped with it; the datagram lane will need it.
 - `touch_*`, `text`, `preedit` and `delete_surrounding` reach nobody (i4d
   has no `wl_touch` or text-input yet). Their serials are counted.
 - Every device is at the session's one output, whatever `get_device` names.
 - `repeat` takes effect with the device's keymap, not alone.
-- `warp` and `text_field` are never sent.
+- `text_field` is never sent.
 
 A frame goes to an output in the first encoding it named that the frame can
 travel in: `buffer` (a wl_shm pool, or a GPU buffer in a layout the output
@@ -60,7 +75,7 @@ Not yet as the presenter XML says:
   `shown`, as with a head today, and the times in it are not used.
 - Nodes are windows' main surfaces only: no popup, subsurface, layer or
   decoration nodes (title bars are not drawn). `source` and `settled` are
-  never sent. A border's colours are i3's defaults.
+  never sent.
 - `resume` is not honoured (`token` is sent, never accepted), and
   `refresh` ignores `have`: the next frame stands alone.
 - A frame's `serial` is the arrangement in force when it is sent.

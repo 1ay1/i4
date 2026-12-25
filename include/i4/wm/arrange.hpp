@@ -21,6 +21,9 @@ namespace i4::wm {
 
 enum class Layer : std::uint8_t { tiling, floating, fullscreen };
 
+/// i3's client.focused and client.unfocused border colours, 0xAARRGGBB.
+inline constexpr std::uint32_t kFocusedColour = 0xff4c7899, kUnfocusedColour = 0xff333333;
+
 struct Tile {
     WindowId window;
     ConId con;
@@ -77,5 +80,7 @@ struct Arrangement {
 /// focused con, `!` on the fullscreen one, floating cons after a `|`.
 [[nodiscard]] std::string shape(const State& state, WorkspaceId workspace);
 [[nodiscard]] std::string shape(const State& state);  // the focused workspace
+/// Every workspace so, by name, the focused one in brackets.
+[[nodiscard]] std::string overview(const State& state);
 
 }  // namespace i4::wm

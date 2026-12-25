@@ -7,6 +7,8 @@
 //   conform_control.cpp  a control peer: i4_control_v1, request by request
 //   conform_input.cpp  an input peer and an app: i4_input_v1, edge by edge
 //   conform_presenter.cpp  a presenter and an app: i4_presenter_v1, pixel by pixel
+//   conform_manager.cpp  window managers, an app and a typist: i4_manager_v1
+//   conform_app.hpp    the app of that one
 //   conform_race.cpp   the same work asked of i4d and of a headless sway
 //   conform.cpp        runs them against a real i4d and judges the numbers
 //
@@ -148,6 +150,14 @@ struct Peers {
 /// protocols/i4/i4-presenter-v1.xml says. The session must have no other
 /// window and no head. 0: all as specified.
 [[nodiscard]] int presenter(const std::string& display, const Peers& peers);
+
+// -- the manager -----------------------------------------------------------------
+
+/// Be an application on `display` and its session's window manager at `peers`
+/// (i4_manager_v1), then lose the session to a second one, as
+/// protocols/i4/i4-manager-v1.xml says. The session must have no other
+/// window and no head. 0: all as specified.
+[[nodiscard]] int manage(const std::string& display, const Peers& peers);
 
 // -- the race ----------------------------------------------------------------------
 

@@ -1,6 +1,7 @@
 // src/server/keyboard.cpp — xkbcommon, once.
 #include "keyboard.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <memory>
 
@@ -97,6 +98,27 @@ std::expected<Keymap, std::string> Keymap::from_text(const std::string& text) {
 std::uint32_t Keymap::mask(wm::Mods m) const {
     return (m.has(wm::Mod::shift) ? shift_ : 0) | (m.has(wm::Mod::ctrl) ? ctrl_ : 0) |
            (m.has(wm::Mod::alt) ? alt_ : 0) | (m.has(wm::Mod::super) ? super_ : 0);
+}
+
+std::expected<Keysyms, std::string> Keymap::keysyms(const std::string& text) {
+    auto ctx = context();
+    if (!ctx) return std::unexpected("xkb: no context");
+    std::unique_ptr<xkb_keymap, KeymapFree> km{xkb_keymap_new_from_buffer(
+        ctx.get(), text.data(), text.size(), XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS)};
+    if (!km) return std::unexpected("xkb: a keymap that does not compile");
+    Keysyms out;
+    // xkb's keycodes are evdev's plus 8.
+    const auto last = xkb_keymap_max_keycode(km.get());
+    out.sym.resize(last > 8 ? std::min<std::size_t>(last - 7, 1024) : 0);
+    for (std::uint32_t code = 0; code < out.sym.size(); ++code) {
+        const xkb_keysym_t* syms = nullptr;
+        if (xkb_keymap_key_get_syms_by_level(km.get(), code + 8, 0, 0, &syms) == 1) out.sym[code] = syms[0];
+    }
+    out.shift = bit(km.get(), XKB_MOD_NAME_SHIFT);
+    out.ctrl = bit(km.get(), XKB_MOD_NAME_CTRL);
+    out.alt = bit(km.get(), XKB_MOD_NAME_ALT);
+    out.super = bit(km.get(), XKB_MOD_NAME_LOGO);
+    return out;
 }
 
 }  // namespace i4::server

@@ -7,13 +7,12 @@
 // shown nothing and what it types is routed exactly as a head's is.
 //
 // Not yet as the XML says, each because the thing it needs is not built:
-//   * stamp is accepted and waited on by nothing (no manager commits yet)
-//   * keys are matched against no manager's bindings: they go to the
-//     application with the keyboard
+//   * stamp is accepted and waits for nothing: on one connection a commit
+//     and the input stamped with it already arrive in order
 //   * touch, text, preedit and delete_surrounding are counted (their
 //     serials) and reach nobody: i4d has no wl_touch or text-input yet
 //   * every device is at the session's one output, whatever it names
-//   * warp and text_field are never sent
+//   * text_field is never sent
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -61,11 +60,13 @@ void Host::bind_input(srv::Client& client, std::uint32_t version, id_t id) {
         const Key device{&client, made.id()};
         const auto head = next_head_;
         next_head_ = next_head_.next();
-        const auto say = [this, head](link::Up m) { emit(ev::HeadSaid{head, std::move(m)}); };
         // The device, looked up afresh each time: a request may find it gone.
         const auto dev = [this, device]() -> Device* {
             const auto it = devices_.find(device);
             return it == devices_.end() ? nullptr : &it->second;
+        };
+        const auto say = [this, head, dev](link::Up m, std::uint32_t time = 0) {
+            emit(ev::HeadSaid{head, std::move(m), time, dev() ? dev()->mods : wm::Mods{}});
         };
 
         auto dl = std::make_shared<srv::RequestListener<D>>();
@@ -107,9 +108,9 @@ void Host::bind_input(srv::Client& client, std::uint32_t version, id_t id) {
         });
         dl->on<D::requests::stamp>([](D::stamp, std::uint32_t) {});
 
-        dl->on<D::requests::key>([this, device, dev, say](std::uint32_t serial, std::uint32_t, std::uint32_t key, D::state state) {
+        dl->on<D::requests::key>([this, device, dev, say](std::uint32_t serial, std::uint32_t time, std::uint32_t key, D::state state) {
             if (!edge(device, serial)) return;
-            say(link::up::Key{key, state == D::state::pressed, dev()->mods});
+            say(link::up::Key{key, state == D::state::pressed, dev()->mods}, time);
         });
         dl->on<D::requests::modifiers>(
             [dev, say](std::uint32_t depressed, std::uint32_t latched, std::uint32_t locked, std::uint32_t group) {
@@ -133,11 +134,11 @@ void Host::bind_input(srv::Client& client, std::uint32_t version, id_t id) {
             if (dev()) say(link::up::Motion{{x.to_int(), y.to_int()}});
         });
         dl->on<D::requests::button>(
-            [this, device, dev, say](std::uint32_t serial, std::uint32_t, std::uint32_t button, D::state state) {
+            [this, device, dev, say](std::uint32_t serial, std::uint32_t time, std::uint32_t button, D::state state) {
                 if (!edge(device, serial)) return;
                 const bool pressed = state == D::state::pressed;
                 if (pressed) dev()->buttons.insert(button); else dev()->buttons.erase(button);
-                say(link::up::Button{button, pressed});
+                say(link::up::Button{button, pressed}, time);
             });
         dl->on<D::requests::axis>([this, device, say](std::uint32_t serial, std::uint32_t, std::uint32_t source, wl::fixed dx,
                                                      wl::fixed dy, std::int32_t dx120, std::int32_t dy120, D::axis_stop stop) {
@@ -159,7 +160,7 @@ void Host::bind_input(srv::Client& client, std::uint32_t version, id_t id) {
 
         made.bind<1>(dl);
         devices_[device].id = head;
-        emit(ev::HeadJoined{head});
+        emit(ev::HeadJoined{head, peer_of(client)});
         send_cursor(device, cursor_);
     });
     client.bind_resource<I, 1>(id, l, version);
@@ -187,6 +188,18 @@ void Host::drop_device(const Key& device) {
     // which knows them (ev::HeadLeft).
     for (auto button : d.buttons) emit(ev::HeadSaid{d.id, link::up::Button{button, false}});
     emit(ev::HeadLeft{d.id});
+}
+
+void Host::handle(const fx::Hold& e) { holding_ = e.on; }
+
+void Host::handle(const fx::Warp& e) {
+    for (const auto& [device, d] : devices_) Dev{device.first, device.second}.send<D::events::warp>(e.at.x, e.at.y);
+}
+
+void Host::handle(const fx::Cursor& e) {
+    // Whatever a client had set is over: it says again when it is entered.
+    cursor_surface_ = nullptr;
+    publish_cursor({link::down::CursorShape{e.shape}});
 }
 
 void Host::send_cursor(const Key& device, const link::down::Cursor& c) {

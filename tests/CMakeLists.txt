@@ -38,6 +38,11 @@ target_link_libraries(test_session PRIVATE i4_session i4_warnings)
 target_include_directories(test_session PRIVATE ${PROJECT_SOURCE_DIR}/src)
 add_test(NAME test_session COMMAND test_session)
 
+add_executable(test_manager test_manager.cpp)
+target_link_libraries(test_manager PRIVATE i4_session i4_warnings)
+target_include_directories(test_manager PRIVATE ${PROJECT_SOURCE_DIR}/src)
+add_test(NAME test_manager COMMAND test_manager)
+
 # Compile-fail: each file in fail/ must compile as written and must NOT
 # compile with -DI4_FAIL. The positive control stops a typo or a missing
 # include from passing as "it failed to compile, as intended".
@@ -92,8 +97,11 @@ if(TARGET i4-conform)
     # And as a presenter taking raw frames: i4_presenter_v1 as its XML says.
     add_test(NAME conform_presenter COMMAND i4-conform --presenter --i4d $<TARGET_FILE:i4d>)
     set_tests_properties(conform_presenter PROPERTIES TIMEOUT 60)
-    # Both again over the sealed network link, where descriptors cannot travel.
-    foreach(role input presenter)
+    # And as a window manager, a second one, and somebody typing: i4_manager_v1.
+    add_test(NAME conform_manager COMMAND i4-conform --manager --i4d $<TARGET_FILE:i4d>)
+    set_tests_properties(conform_manager PROPERTIES TIMEOUT 60)
+    # All but control again over the sealed network link, where descriptors cannot travel.
+    foreach(role input presenter manager)
         add_test(NAME conform_${role}_across COMMAND i4-conform --${role} --across --i4d $<TARGET_FILE:i4d>)
         set_tests_properties(conform_${role}_across PROPERTIES TIMEOUT 60)
     endforeach()

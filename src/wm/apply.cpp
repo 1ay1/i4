@@ -811,4 +811,13 @@ Outcome run(State& s, std::string_view commands) {
     return apply(s, ev::Run{std::move(*script)});
 }
 
+std::string complaint(const ParseError& e) { return "at " + std::to_string(e.offset) + ": " + e.message; }
+
+std::string complaint(const std::vector<Result>& results) {
+    std::string out;
+    for (std::size_t i = 0; i < results.size(); ++i)
+        if (!results[i]) out += (out.empty() ? "" : "\n") + std::to_string(i + 1) + ": " + results[i].error();
+    return out;
+}
+
 }  // namespace i4::wm

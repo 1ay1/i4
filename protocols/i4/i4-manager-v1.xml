@@ -147,8 +147,9 @@
         round trip before it learns its size. The server stores a
         rectangle; it still decides nothing.
 
-        width or height 0 clears it. With no size that applies, a new
-        window picks its own.
+        A window with a parent (a dialog), or whose least and greatest
+        sizes are the same, is not given it. width or height 0 clears it.
+        With no size that applies, a new window picks its own.
       </description>
       <arg name="output" type="object" interface="i4_manager_output_v1" allow-null="true"/>
       <arg name="width" type="int"/>

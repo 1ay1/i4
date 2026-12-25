@@ -15,6 +15,7 @@
 #include <i4/wl/fd.hpp>
 
 #include "i4/wm/bindings.hpp"
+#include "manage.hpp"
 
 struct xkb_keymap;
 
@@ -40,6 +41,9 @@ public:
 
     /// The depressed-modifiers mask for wl_keyboard.modifiers.
     [[nodiscard]] std::uint32_t mask(wm::Mods m) const;
+
+    /// What the keys of a keymap (XKB text v1) are.
+    [[nodiscard]] static std::expected<Keysyms, std::string> keysyms(const std::string& text);
 
 private:
     static std::expected<Keymap, std::string> share(::xkb_keymap* km, std::string_view verbatim);

@@ -353,14 +353,14 @@ TEST(presenters_are_told_the_scene_when_it_changes_and_only_then) {
     CHECK(scene.size() == 1 && scene.at(0).nodes.size() == 1);
     if (scene.size() == 1 && scene.at(0).nodes.size() == 1) {
         const auto& n = scene.at(0).nodes.at(0);
-        CHECK(n.window == wm::WindowId{1} && n.shown && n.focused && n.rect.size.width > 0 && n.rect.size.height > 0);
+        CHECK(n.window == wm::WindowId{1} && n.shown && n.border.argb != 0 && n.rect.size.width > 0 && n.rect.size.height > 0);
     }
     h.send(ev::Mapped{wm::WindowId{2}, app("b")});
     scene = all<do_scene>(h);
     CHECK(scene.size() == 1 && scene.at(0).nodes.size() == 2);
     if (scene.size() == 1 && scene.at(0).nodes.size() == 2) {
         const auto& n = scene.at(0).nodes;
-        CHECK(n.at(0).rect != n.at(1).rect && n.at(0).focused != n.at(1).focused && n.at(0).shown && n.at(1).shown);
+        CHECK(n.at(0).rect != n.at(1).rect && n.at(0).border != n.at(1).border && n.at(0).shown && n.at(1).shown);
     }
     // New pixels move nothing: nothing is said.
     h.send(ev::Committed{wm::WindowId{1}, 1});

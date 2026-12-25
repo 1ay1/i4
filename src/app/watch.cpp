@@ -26,7 +26,6 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
-#include <filesystem>
 #include <optional>
 #include <string>
 #include <variant>
@@ -43,6 +42,7 @@
 #include "i4/link/predict.hpp"
 #include "i4/link/protocol.hpp"
 #include "i4/wm/arrange.hpp"
+#include "peers.hpp"
 
 namespace {
 
@@ -100,13 +100,7 @@ struct Watch {
             out.push_back(Cmd::quit(0));
             return Cmd::batch(std::move(out));
         }
-        const auto& s = m.replica.shown();
-        std::string line;
-        for (const auto& [id, w] : s.workspaces) {
-            const bool focused = s.focus && s.cons.at(*s.focus).workspace == id;
-            line += (focused ? "[" : " ") + w.name + (focused ? "]" : " ") + " " + wm::shape(s, id) + "   ";
-        }
-        if (line != m.last) {
+        if (auto line = wm::overview(m.replica.shown()); line != m.last) {
             m.last = line;
             out.push_back(Print{line});
         }
@@ -166,27 +160,6 @@ private:
 };
 
 // -- --run: a control peer ---------------------------------------------------------------
-
-/// The peers' socket to talk to: the one named, else this session's own
-/// (when run by something the session started), else the only one there is.
-std::optional<std::string> find_peers(const std::string& runtime, std::string named) {
-    if (!named.empty()) return named;
-    std::error_code ec;
-    if (const char* d = std::getenv("WAYLAND_DISPLAY"); d && *d) {
-        named = std::string("i4-peers.") + d;
-        if (std::filesystem::is_socket(runtime + "/" + named, ec)) return named;
-    }
-    std::vector<std::string> found;
-    for (const auto& e : std::filesystem::directory_iterator(runtime, ec)) {
-        const auto name = e.path().filename().string();
-        if (name.starts_with("i4-peers.") && !name.ends_with(".lock") && e.is_socket(ec)) found.push_back(name);
-    }
-    if (found.size() == 1) return found.front();
-    std::fprintf(stderr, found.empty() ? "i4-watch: no session in %s\n" : "i4-watch: several sessions in %s: say which with --peers\n",
-                 runtime.c_str());
-    for (const auto& f : found) std::fprintf(stderr, "  --peers %s\n", f.c_str());
-    return std::nullopt;
-}
 
 int run(const std::string& peers, std::string_view commands) {
     using namespace i4::wl;
@@ -262,7 +235,7 @@ int main(int argc, char** argv) {
         }
     }
     if (commands) {
-        const auto name = find_peers(runtime ? runtime : "/tmp", peers);
+        const auto name = i4::app::find_peers("i4-watch", runtime ? runtime : "/tmp", peers);
         return name ? run(*name, *commands) : 1;
     }
     auto ch = i4::transport::Channel::connect(path);

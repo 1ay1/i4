@@ -167,8 +167,10 @@ void Host::flush() {
     peers_.flush_clients();
     settle_peers();
     // Clients have now been sent everything applied so far.
-    for (auto& [id, h] : heads_) h.input_flushed = h.next_input - 1;
-    for (auto& [device, d] : devices_) d.flushed = d.serial.value_or(0);
+    if (!holding_) {
+        for (auto& [id, h] : heads_) h.input_flushed = h.next_input - 1;
+        for (auto& [device, d] : devices_) d.flushed = d.serial.value_or(0);
+    }
     std::vector<HeadId> ids;
     for (const auto& [id, h] : heads_) ids.push_back(id);
     for (auto id : ids) {

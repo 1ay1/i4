@@ -18,6 +18,7 @@
 
 #include <i4/wl/proto/linux_dmabuf_v1.hpp>
 #include <i4/wl/proto/cursor_shape_v1.hpp>
+#include <i4/wl/proto/i4_manager_v1.hpp>
 
 #include "host.hpp"
 #include "i4/base/match.hpp"
@@ -316,7 +317,8 @@ void Host::committed(Surface& s) {
         // On the session's output: toolkits that size buffers by the
         // outputs a surface is on (GLFW, so kitty) learn its scale here.
         enter_outputs(s);
-        emit(ev::Mapped{w, t.info});
+        emit(ev::Mapped{w, t.info, t.hints});
+        for (const auto& [what, value] : std::exchange(t.asked, {})) emit(ev::Asked{w, what, value});
     }
     // Damage with no buffer belongs to the newest frame, which may still be
     // on its way (see below).
@@ -326,7 +328,7 @@ void Host::committed(Surface& s) {
         // Explicit sync: the GPU may still be drawing it. It becomes the
         // content when the kernel says the acquire point has signalled (an
         // eventfd on the loop: no thread, no CPU wait, no head involved).
-        Surface::Staged st{s.current.buffer, release, frames, 0, inputs_sent()};
+        Surface::Staged st{s.current.buffer, release, frames, 0, inputs_sent(), t.acked};
         if (auto ev = syncobjs_.when(acquire->timeline->handle, acquire->value)) {
             auto token = kSyncBase + (next_wait_++ % kSyncSpan);
             while (waits_.contains(token)) token = kSyncBase + (next_wait_++ % kSyncSpan);
@@ -351,7 +353,7 @@ void Host::committed(Surface& s) {
     }
     // Implicit sync (or a detach): ready now, and newer than anything staged.
     supersede(s, n);
-    show(s, s.current.buffer, std::nullopt, frames, inputs_sent());
+    show(s, s.current.buffer, std::nullopt, frames, inputs_sent(), t.acked);
 }
 
 void Host::acquired(Surface& s, std::uint64_t n) {
@@ -374,7 +376,7 @@ void Host::acquired(Surface& s, std::uint64_t n) {
         return;
     }
     s.content_commit = n;
-    show(s, st.buffer, std::move(st.release), st.frames, std::move(st.inputs));
+    show(s, st.buffer, std::move(st.release), st.frames, std::move(st.inputs), st.answers);
 }
 
 void Host::supersede(Surface& s, std::uint64_t n) {
@@ -399,7 +401,7 @@ std::map<HeadId, std::uint64_t> Host::inputs_sent() const {
 }
 
 void Host::show(Surface& s, std::optional<id_t> buffer, std::optional<SyncPoint> release,
-                const std::vector<id_t>& frames, std::map<HeadId, std::uint64_t> inputs) {
+                const std::vector<id_t>& frames, std::map<HeadId, std::uint64_t> inputs, std::uint32_t answers) {
     auto& t = *s.toplevel;
     const auto w = std::get<life::Mapped>(t.life).window;
     if (buffer && buffers_.contains({s.client, *buffer})) {
@@ -416,7 +418,9 @@ void Host::show(Surface& s, std::optional<id_t> buffer, std::optional<SyncPoint>
             std::fprintf(stderr, "i4d: t=%.3f commit window %u gen %llu\n",
                          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(),
                          w.value, static_cast<unsigned long long>(t.generation));
-        emit(ev::Committed{w, t.generation});
+        const auto px = match(buffers_[{s.client, *buffer}], [](const auto& b) { return Size<space::Desktop>{b.width, b.height}; });
+        const auto scale = std::max(1, s.buffer_scale);
+        emit(ev::Committed{w, t.generation, {px.width / scale, px.height / scale}, answers});
         return;
     }
     // Detached: nothing is on screen from this surface any more, and what
@@ -490,33 +494,59 @@ void Host::bind_xdg(srv::Client& client, std::uint32_t version, id_t id) {
             s->toplevel->xdg_surface = xsid;
             s->toplevel->xdg_toplevel = t.id();
             s->toplevel->version = version;
+            s->toplevel->hints.pid = client.credentials().pid;
+            if (capabilities_ != kAllCapabilities) send_capabilities(*s);
 
             // A change to what the window manager knows about the window.
             auto changed = [this, &client, sid](auto&& edit) {
                 auto* x = surface(&client, sid);
                 if (!x || !x->toplevel) return;
-                edit(x->toplevel->info);
+                edit(*x->toplevel);
                 if (const auto* m = std::get_if<life::Mapped>(&x->toplevel->life))
-                    emit(ev::Retitled{m->window, x->toplevel->info});
+                    emit(ev::Retitled{m->window, x->toplevel->info, x->toplevel->hints});
+            };
+            // It asks its manager for something: kept until it is a window.
+            using Ask = wl::proto::i4_window_v1::ask;
+            auto asks = [this, &client, sid](Ask what, std::uint32_t value = 0) {
+                auto* x = surface(&client, sid);
+                if (!x || !x->toplevel) return;
+                const auto code = static_cast<std::uint32_t>(what);
+                if (const auto* m = std::get_if<life::Mapped>(&x->toplevel->life))
+                    emit(ev::Asked{m->window, code, value});
+                else if (x->toplevel->asked.size() < 16)
+                    x->toplevel->asked.emplace_back(code, value);
             };
             auto tl = std::make_shared<srv::RequestListener<xdg_toplevel>>();
             tl->on<xdg_toplevel::requests::set_title>(
-                [changed](std::string_view v) { changed([&](wm::WindowInfo& i) { i.title = std::string(v); }); });
+                [changed](std::string_view v) { changed([&](Toplevel& top) { top.info.title = std::string(v); }); });
             tl->on<xdg_toplevel::requests::set_app_id>(
-                [changed](std::string_view v) { changed([&](wm::WindowInfo& i) { i.app_id = std::string(v); }); });
+                [changed](std::string_view v) { changed([&](Toplevel& top) { top.info.app_id = std::string(v); }); });
             // A transient (a dialog) floats, as in i3.
-            tl->on<xdg_toplevel::requests::set_parent>(
-                [changed](Ref<xdg_toplevel> p) { changed([&](wm::WindowInfo& i) { i.floating = bool(p); }); });
-            tl->on<xdg_toplevel::requests::set_min_size>([](std::int32_t, std::int32_t) {});
-            tl->on<xdg_toplevel::requests::set_max_size>([](std::int32_t, std::int32_t) {});
-            tl->on<xdg_toplevel::requests::set_maximized>([] {});
-            tl->on<xdg_toplevel::requests::unset_maximized>([] {});
-            tl->on<xdg_toplevel::requests::set_minimized>([] {});
-            tl->on<xdg_toplevel::requests::set_fullscreen>([](Ref<wl_output>) {});
-            tl->on<xdg_toplevel::requests::unset_fullscreen>([] {});
-            tl->on<xdg_toplevel::requests::move>([](Ref<wl_seat>, std::uint32_t) {});
-            tl->on<xdg_toplevel::requests::resize>([](Ref<wl_seat>, std::uint32_t, xdg_toplevel_resize_edge) {});
-            tl->on<xdg_toplevel::requests::show_window_menu>([](Ref<wl_seat>, std::uint32_t, std::int32_t, std::int32_t) {});
+            tl->on<xdg_toplevel::requests::set_parent>([this, &client, changed](Ref<xdg_toplevel> p) {
+                std::optional<wm::WindowId> parent;
+                for (const auto& [key, x] : surfaces_)
+                    if (p && key.first == &client && x && x->toplevel && x->toplevel->xdg_toplevel == p.id)
+                        if (const auto* m = std::get_if<life::Mapped>(&x->toplevel->life)) parent = m->window;
+                changed([&](Toplevel& top) {
+                    top.info.floating = bool(p);
+                    top.hints.parent = parent;
+                });
+            });
+            tl->on<xdg_toplevel::requests::set_min_size>(
+                [changed](std::int32_t w, std::int32_t h) { changed([&](Toplevel& top) { top.hints.min = {w, h}; }); });
+            tl->on<xdg_toplevel::requests::set_max_size>(
+                [changed](std::int32_t w, std::int32_t h) { changed([&](Toplevel& top) { top.hints.max = {w, h}; }); });
+            tl->on<xdg_toplevel::requests::set_maximized>([asks] { asks(Ask::maximize, 1); });
+            tl->on<xdg_toplevel::requests::unset_maximized>([asks] { asks(Ask::maximize, 0); });
+            tl->on<xdg_toplevel::requests::set_minimized>([asks] { asks(Ask::minimize); });
+            tl->on<xdg_toplevel::requests::set_fullscreen>([asks](Ref<wl_output>) { asks(Ask::fullscreen, 1); });
+            tl->on<xdg_toplevel::requests::unset_fullscreen>([asks] { asks(Ask::fullscreen, 0); });
+            tl->on<xdg_toplevel::requests::move>([asks](Ref<wl_seat>, std::uint32_t) { asks(Ask::move); });
+            tl->on<xdg_toplevel::requests::resize>([asks](Ref<wl_seat>, std::uint32_t, xdg_toplevel_resize_edge edge) {
+                asks(Ask::resize, static_cast<std::uint32_t>(edge));
+            });
+            tl->on<xdg_toplevel::requests::show_window_menu>(
+                [asks](Ref<wl_seat>, std::uint32_t, std::int32_t, std::int32_t) { asks(Ask::menu); });
             tl->on<xdg_toplevel::requests::destroy>([this, &client, sid] {
                 auto* x = surface(&client, sid);
                 if (!x) return;
@@ -539,7 +569,11 @@ void Host::bind_xdg(srv::Client& client, std::uint32_t version, id_t id) {
                 client.display()->next_serial());
         });
         xl->on<xdg_surface::requests::set_window_geometry>([](std::int32_t, std::int32_t, std::int32_t, std::int32_t) {});
-        xl->on<xdg_surface::requests::ack_configure>([](std::uint32_t) {});
+        // The session numbers its Configures and i4d sends them by that
+        // number, so this is ev::Committed::answers from the next commit on.
+        xl->on<xdg_surface::requests::ack_configure>([this, &client, sid](std::uint32_t serial) {
+            if (auto* x = surface(&client, sid); x && x->toplevel) x->toplevel->acked = serial;
+        });
         xl->on<xdg_surface::requests::destroy>([] {});
         xs.bind<xdg_version>(xl);
     });
@@ -665,17 +699,25 @@ void Host::handle(const fx::Configure& e) {
     auto* s = surface(e.window);
     if (!s || !s->toplevel) return;
     const auto& t = *s->toplevel;
-    std::vector<std::uint32_t> states;
-    if (e.activated) states.push_back(static_cast<std::uint32_t>(xdg_toplevel::state::activated));
-    // Tiled on every edge (v2+): no client shadows, corners or resize handles.
-    if (t.version >= 2)
-        for (auto st : {xdg_toplevel::state::tiled_left, xdg_toplevel::state::tiled_right,
-                        xdg_toplevel::state::tiled_top, xdg_toplevel::state::tiled_bottom})
-            states.push_back(static_cast<std::uint32_t>(st));
-    const std::span<const std::byte> bytes{reinterpret_cast<const std::byte*>(states.data()), states.size() * 4};
+    using S = xdg_toplevel::state;
+    std::vector<std::uint32_t> said;
+    const auto say = [&](bool is, S state) {
+        if (is) said.push_back(static_cast<std::uint32_t>(state));
+    };
+    say(e.activated, S::activated);
+    say(e.states & states::maximized, S::maximized);
+    say(e.states & states::fullscreen, S::fullscreen);
+    say(e.states & states::resizing, S::resizing);
+    if (t.version >= 2) {
+        say(e.states & states::tiled_left, S::tiled_left);
+        say(e.states & states::tiled_right, S::tiled_right);
+        say(e.states & states::tiled_top, S::tiled_top);
+        say(e.states & states::tiled_bottom, S::tiled_bottom);
+    }
+    const std::span<const std::byte> bytes{reinterpret_cast<const std::byte*>(said.data()), said.size() * 4};
     srv::Resource<xdg_toplevel, xdg_version>{s->client, t.xdg_toplevel}.send<xdg_toplevel::events::configure>(
-        std::max(1, e.size.width), std::max(1, e.size.height), bytes);
-    srv::Resource<xdg_surface, xdg_version>{s->client, t.xdg_surface}.send<xdg_surface::events::configure>(display_.next_serial());
+        std::max(0, e.size.width), std::max(0, e.size.height), bytes);
+    srv::Resource<xdg_surface, xdg_version>{s->client, t.xdg_surface}.send<xdg_surface::events::configure>(e.number);
 }
 
 void Host::handle(const fx::Close& e) {

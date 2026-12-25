@@ -61,8 +61,6 @@ using B = wl::proto::i4_buffer_v1;
 using Out = srv::Resource<O, 1>;
 using Shm = wl::proto::wl_shm::format;
 
-/// i3's client.focused and client.unfocused border colours.
-constexpr std::uint32_t kFocused = 0xff4c7899, kUnfocused = 0xff333333;
 /// Frames a presenter may leave unacknowledged before the oldest is forgotten.
 constexpr std::size_t kUnshown = 64;
 /// The DRM layouts whose fourth byte is alpha.
@@ -163,7 +161,7 @@ void Host::bind_presenter(srv::Client& client, std::uint32_t version, id_t id) {
             const auto head = o->head;
             link::up::Caps caps{};
             if (takes(O::encoding::buffer)) caps.formats = o->formats;
-            emit(ev::HeadJoined{head});
+            emit(ev::HeadJoined{head, peer_of(*output.first)});
             emit(ev::HeadSaid{head, link::up::Hello{link::protocol}});
             emit(ev::HeadSaid{head, std::move(caps)});
         });
@@ -243,9 +241,9 @@ void Host::send_scene(const Key& output, Output& o) {
         if (fresh) r.send<O::events::node>(id, 0u, id, O::kind::window);
         if (fresh || told.node.rect != n.rect || told.order != order)
             r.send<O::events::geometry>(id, n.rect.origin.x, n.rect.origin.y, n.rect.size.width, n.rect.size.height, order);
-        if (fresh || told.node.border != n.border || told.node.focused != n.focused)
-            r.send<O::events::border>(id, O::edges::top | O::edges::bottom | O::edges::left | O::edges::right,
-                                      static_cast<std::uint32_t>(std::max(0, n.border)), n.focused ? kFocused : kUnfocused);
+        if (fresh || told.node.border != n.border)
+            r.send<O::events::border>(id, static_cast<O::edges>(n.border.edges),
+                                      static_cast<std::uint32_t>(std::max(0, n.border.width)), n.border.argb);
         if (fresh || told.node.shown != n.shown)
             r.send<O::events::visibility>(id, n.shown ? O::visibility::shown : O::visibility::hidden);
         changed = changed || fresh || told.node != n || told.order != order;

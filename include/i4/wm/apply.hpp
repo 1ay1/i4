@@ -69,4 +69,9 @@ Outcome apply(State& state, const Event& event);
 /// result and changes nothing.
 Outcome run(State& state, std::string_view commands);
 
+/// What was wrong, for whoever gave the commands: "at 13: ..." for a typo; a
+/// line for each command that failed ("2: ..."), empty if none did.
+[[nodiscard]] std::string complaint(const ParseError& error);
+[[nodiscard]] std::string complaint(const std::vector<Result>& results);
+
 }  // namespace i4::wm

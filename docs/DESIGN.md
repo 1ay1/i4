@@ -1,13 +1,12 @@
 # i4d as an open display server
 
-**Status: the protocol is written; the control, input and presenter roles
-are served (no video yet); the manager is not.** The four roles are specified in
+**Status: the protocol is written and its four roles are served (no video
+yet); i4-head does not use them yet.** The four roles are specified in
 `protocols/i4/` (XML, plus `README.md` for how messages are carried and for
 what is served short of the XML), validated by
 `wayland-scanner`, compiled as libwayland's own generated C (a ctest), and
-compiled into C++ types by the build. i4d serves `i4_control_v1`,
-`i4_input_v1` and `i4_presenter_v1` on a second socket; i4-head uses none
-of them yet, and for it i4d still speaks the older link.
+compiled into C++ types by the build. i4d serves all four on a second
+socket; i4-head uses none of them yet, and for it i4d still speaks the older link.
 `ARCHITECTURE.md`
 describes what runs; this describes where the server is going, and why.
 
@@ -578,14 +577,20 @@ Each step leaves ctest green and i4-head working.
    (`i4-conform --presenter` checks the pixels one by one). All of it
    crosses a network as well, over the sealed TCP link in the control and
    blob lanes (`i4d --peers-remote`, `i4-conform --across`). Next: video,
-   and the datagram lane (`protocols/i4/README.md`). i4-head cannot move yet: what it asks of the
-   session today (`up::Request`, against its replica of `wm::State`) has no
-   role to go to until the manager is one.
-4. Split `session.cpp`: scene store in the server, `wm` behind the manager
-   interface, first as an in-process peer inside i4d.
+   and the datagram lane (`protocols/i4/README.md`). i4-head cannot move
+   yet: what it asks of the session (`up::Request`, against its replica of
+   `wm::State`) becomes a manager's commits in step 5.
+4. ~~Split `session.cpp`~~ Done: the scene store is `src/server/desk.cpp`,
+   which places nothing by itself. The i3 inside i4d (`builtin.cpp`) speaks
+   to it only in the manager's words (`manage.hpp`), and a peer that claims
+   `i4_manager_v1` speaks the same ones (`session_manager.cpp` for who
+   manages, bindings and `settled`; `host_manager.cpp` for the wire). The
+   built-in one stands in until a peer claims, and a chord given at an
+   i4-head brings it back. `expect` is here already. `i4-conform --manager`
+   and `tests/test_manager.cpp` are the tests.
 5. Move the manager into i4-head, and i4-head onto the four roles; drop the
    old link and its fingerprint; ship i4-wm; delete `link/predict`; add the
-   layering rule. Commit stamps and `expect` land here, with the manager.
+   layering rule (`server` may not include `wm`). Commit stamps land here.
 6. The server's frame clock, pacing and rate control; the control tail;
    adaptive parity.
 7. Nodes: subsurfaces, popups, layer-shell, decorations.

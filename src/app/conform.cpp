@@ -6,6 +6,7 @@
 //   i4-conform --control [--i4d PATH] [--keep]
 //   i4-conform --input [--across] [--i4d PATH] [--keep]
 //   i4-conform --presenter [--across] [--i4d PATH] [--keep]
+//   i4-conform --manager [--across] [--i4d PATH] [--keep]
 //   i4-conform --race [--keys N] [--windows N] [--i4d PATH] [--keep]
 //
 // --across: the peer is not on this machine. It connects to i4d's
@@ -30,7 +31,8 @@
 // (conform_control.cpp): every request, every answer the protocol promises.
 // --input does the same for i4_input_v1, with an application beside the
 // peer to say what it was told (conform_input.cpp); --presenter for
-// i4_presenter_v1, with an application of known pixels (conform_presenter.cpp).
+// i4_presenter_v1, with an application of known pixels (conform_presenter.cpp);
+// --manager for i4_manager_v1 (conform_manager.cpp).
 //
 // --race asks the same work of i4d and of a headless sway, in turns, and
 // fails where sway's median is the lower (conform_race.cpp).
@@ -372,7 +374,7 @@ std::unique_ptr<wl::Connection> i4::conform::dial(const Peers& peers) {
 }
 
 int main(int argc, char** argv) {
-    bool want_latency = false, want_control = false, want_input = false, want_presenter = false, want_race = false, across = false,
+    bool want_latency = false, want_control = false, want_input = false, want_presenter = false, want_manager = false, want_race = false, across = false,
          check = false, keep = false;
     int keys = 200, enc_w = 0, enc_h = 0, windows = 8;
     long draw_us = 0;
@@ -383,6 +385,7 @@ int main(int argc, char** argv) {
         else if (a == "--control") want_control = true;
         else if (a == "--input") want_input = true;
         else if (a == "--presenter") want_presenter = true;
+        else if (a == "--manager") want_manager = true;
         else if (a == "--race") want_race = true;
         else if (a == "--across") across = true;
         else if (a == "--check") check = true;
@@ -395,11 +398,12 @@ int main(int argc, char** argv) {
         else if (a == "--encode" && i + 1 < argc) std::sscanf(argv[++i], "%dx%d", &enc_w, &enc_h);
     }
     if (enc_w > 0 && enc_h > 0) return encode_cost(enc_w, enc_h, std::min(keys, 500));
-    if (!want_latency && !want_control && !want_input && !want_presenter && !want_race) {
+    if (!want_latency && !want_control && !want_input && !want_presenter && !want_manager && !want_race) {
         std::fprintf(stderr, "usage: i4-conform --latency [--keys N] [--net local,remote,lan,wifi,mobile] [--draw-us N] [--check] "
                              "[--i4d PATH] [--keep]\n       i4-conform --encode WxH [--keys N]\n"
                              "       i4-conform --control [--i4d PATH] [--keep]\n       i4-conform --input [--across] [--i4d PATH] [--keep]\n"
                              "       i4-conform --presenter [--across] [--i4d PATH] [--keep]\n"
+                             "       i4-conform --manager [--across] [--i4d PATH] [--keep]\n"
                              "       i4-conform --race [--keys N] [--windows N] [--i4d PATH] [--keep]\n");
         return 2;
     }
@@ -428,6 +432,14 @@ int main(int argc, char** argv) {
         const auto daemon = start(i4d, keep);
         if (!daemon) return 2;
         const int r = presenter(kDisplay, daemon->peers(across));
+        if (r != 0) print_file(daemon->dir + "/i4d.log");
+        if (keep) std::printf("logs kept in %s\n", daemon->dir.c_str());
+        if (r != 0) return r;
+    }
+    if (want_manager) {
+        const auto daemon = start(i4d, keep);
+        if (!daemon) return 2;
+        const int r = manage(kDisplay, daemon->peers(across));
         if (r != 0) print_file(daemon->dir + "/i4d.log");
         if (keep) std::printf("logs kept in %s\n", daemon->dir.c_str());
         if (r != 0) return r;
