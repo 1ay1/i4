@@ -169,6 +169,7 @@ void Host::forget(srv::Client& c) {
         if (key.first == &c) buffer_gone(key);
     std::erase_if(buffers_, [&](const auto& kv) { return kv.first.first == &c; });
     std::erase_if(params_, [&](const auto& kv) { return kv.first.first == &c; });
+    std::erase_if(regions_, [&](const auto& kv) { return kv.first.first == &c; });
     std::erase_if(feedbacks_, [&](const auto& f) { return f.first == &c; });
     std::erase_if(timelines_, [&](const auto& kv) { return kv.first.first == &c; });
     std::erase_if(offers_, [&](const auto& kv) { return kv.first.first == &c || kv.second.first == &c; });
@@ -243,7 +244,11 @@ void Host::bind_compositor(srv::Client& client, std::uint32_t version, id_t id) 
             [this, &client, sid](std::int32_t dx, std::int32_t dy, std::int32_t dw, std::int32_t dh) {
                 if (auto* x = surface(&client, sid)) x->pending.damage.push_back({dx, dy, dw, dh});
             });
-        sl->on<wl_surface::requests::set_opaque_region>([](Ref<wl_region>) {});
+        sl->on<wl_surface::requests::set_opaque_region>([this, &client, sid](Ref<wl_region> r) {
+            auto* x = surface(&client, sid);
+            const auto it = regions_.find({&client, r.id});
+            if (x) x->pending_opaque = r && it != regions_.end() ? it->second : std::vector<remote::Rect>{};
+        });
         sl->on<wl_surface::requests::set_input_region>([](Ref<wl_region>) {});
         sl->on<wl_surface::requests::set_buffer_scale>([this, &client, sid](std::int32_t scale) {
             if (auto* x = surface(&client, sid)) x->pending_scale = std::clamp(scale, 1, 8);
@@ -263,19 +268,33 @@ void Host::bind_compositor(srv::Client& client, std::uint32_t version, id_t id) 
                 scale_);
     });
 
-    l->on<wl_compositor::requests::create_region>([](srv::NewObject<wl_region> r) {
+    l->on<wl_compositor::requests::create_region>([this, &client](srv::NewObject<wl_region> r) {
+        const Key key{&client, r.id()};
+        regions_[key] = {};
         auto rl = std::make_shared<srv::RequestListener<wl_region>>();
-        rl->on<wl_region::requests::add>([](std::int32_t, std::int32_t, std::int32_t, std::int32_t) {});
-        rl->on<wl_region::requests::subtract>([](std::int32_t, std::int32_t, std::int32_t, std::int32_t) {});
-        rl->on<wl_region::requests::destroy>([] {});
+        rl->on<wl_region::requests::add>([this, key](std::int32_t x, std::int32_t y, std::int32_t w, std::int32_t h) {
+            if (const auto it = regions_.find(key); it != regions_.end()) it->second.push_back({x, y, w, h});
+        });
+        rl->on<wl_region::requests::subtract>([this, key](std::int32_t, std::int32_t, std::int32_t, std::int32_t) {
+            if (const auto it = regions_.find(key); it != regions_.end()) it->second.clear();
+        });
+        rl->on<wl_region::requests::destroy>([this, key] { regions_.erase(key); });
         r.bind<1>(rl);
     });
 
     client.bind_resource<wl_compositor, compositor_version>(id, l, version);
 }
 
+bool Surface::covered(std::int32_t width, std::int32_t height) const {
+    return std::ranges::any_of(opaque, [&](const remote::Rect& r) {
+        return r[0] <= 0 && r[1] <= 0 && (std::int64_t{r[0]} + r[2]) * buffer_scale >= width &&
+               (std::int64_t{r[1]} + r[3]) * buffer_scale >= height;
+    });
+}
+
 void Host::committed(Surface& s) {
     s.buffer_scale = s.pending_scale;
+    s.opaque = s.pending_opaque;
     // linux-drm-syncobj's commit rules, checked before anything is applied.
     if (s.explicit_sync && s.pending.attach && *s.pending.attach) {
         using E = wp_linux_drm_syncobj_surface_v1::error;

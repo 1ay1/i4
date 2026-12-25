@@ -34,7 +34,7 @@ constexpr std::uint64_t kPeersBase = 1ull << 40;  // + i4::wl's key, on the peer
 }  // namespace
 
 Host::Host(Options options, transport::Fd link_listener)
-    : options_(std::move(options)), listener_(std::move(link_listener)), encoder_(!options_.remote.empty()) {
+    : options_(std::move(options)), listener_(std::move(link_listener)), encoder_(!options_.remote.empty() || !options_.peers_remote.empty()) {
     if (auto k = Keymap::compile(options_.keyboard_layout))
         keymap_.emplace(std::move(*k));
     else

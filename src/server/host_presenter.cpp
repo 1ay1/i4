@@ -10,18 +10,26 @@
 //   buffer  the application's own memory, in place: a wl_shm pool, or a GPU
 //           buffer in a layout the output said it samples (`format`)
 //   tiles   what changed since the output's last frame, lossless
+//   hevc    a GPU buffer as lossless 4:4:4 video, encoded where it is
 //   raw     every pixel, a copy (one zstd frame of it, across a network)
 // with the application's damage since the output's last frame before it.
+//
+// A GPU buffer that does not go in place is read by the GPU encoder
+// (encoder.hpp), which a session has when a peer or head may come over a
+// network. An output that named both tiles and hevc is sent whichever suits
+// the frame: video for one that is mostly new, if its decoder is hardware,
+// and tiles for the rest. Video has no alpha, so it is only for windows that
+// are opaque.
 //
 // Across a network memory is not shared, so `buffer` is never chosen; and an
 // output whose link is full is sent nothing until there is room, then each
 // window's newest frame.
 //
 // Not yet as the XML says:
-//   * no video encoding is produced (an output that names one is sent the
-//     next it named)
-//   * a GPU buffer is read by nobody here: one that cannot go in place (the
-//     output does not take `buffer`, or not that layout) is not shown
+//   * the one video produced is hevc, 8-bit 4:4:4 (an output that names
+//     another is sent the next it named)
+//   * without the encoder (no network, or no NVENC) a GPU buffer is read by
+//     nobody here: one that cannot go in place is not shown
 //   * the session has one output, whose size is the last mode any presenter
 //     gave; every presenter shows all of it. scale is recorded and ignored
 //   * a way to take frames can be added by a later ready, never taken back
@@ -64,6 +72,9 @@ using Shm = wl::proto::wl_shm::format;
 constexpr std::size_t kUnshown = 64;
 /// The DRM layouts whose fourth byte is alpha.
 constexpr std::uint32_t kAr24 = 0x34325241, kAb24 = 0x34324241;
+/// A window smaller than this, either way, is not worth a video encoder
+/// (NVENC refuses the smallest): its tiles are few.
+constexpr std::int32_t kFilmed = 256;
 
 constexpr std::uint32_t code(O::encoding e) { return static_cast<std::uint32_t>(e); }
 
@@ -105,6 +116,14 @@ wl::OwnedFd file_of(std::size_t size, F fill) {
     return fd;
 }
 
+/// A file of just these bytes.
+wl::OwnedFd file_with(std::span<const std::byte> bytes) {
+    return file_of(bytes.size(), [&](std::byte* px) {
+        std::memcpy(px, bytes.data(), bytes.size());
+        return true;
+    });
+}
+
 }  // namespace
 
 void Host::bind_presenter(srv::Client& client, std::uint32_t version, id_t id) {
@@ -134,10 +153,12 @@ void Host::bind_presenter(srv::Client& client, std::uint32_t version, id_t id) {
             if (auto* o = out()) o->width = w, o->height = h, o->scale = scale, o->refresh = refresh;
         });
         ol->on<O::requests::encoding>(
-            [out, &client](O::encoding e, O::chroma, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) {
+            [out, &client](O::encoding e, O::chroma chroma, std::uint32_t depth, std::uint32_t w, std::uint32_t h, std::uint32_t hardware) {
                 if (e == O::encoding::buffer && client.carried()) return;
-                if (auto* o = out(); o && std::ranges::find(o->encodings, code(e)) == o->encodings.end())
-                    o->encodings.push_back(code(e));
+                auto* o = out();
+                if (!o || std::ranges::find(o->encodings, code(e)) != o->encodings.end()) return;
+                o->encodings.push_back(code(e));
+                if (e == O::encoding::hevc && chroma == O::chroma::yuv444 && depth >= 8) o->hevc = Output::Hevc{w, h, hardware != 0};
             });
         ol->on<O::requests::format>([out](std::uint32_t fourcc, std::uint32_t hi, std::uint32_t lo) {
             if (auto* o = out()) o->formats.push_back({fourcc, (std::uint64_t{hi} << 32) | lo});
@@ -154,7 +175,10 @@ void Host::bind_presenter(srv::Client& client, std::uint32_t version, id_t id) {
             const Size<space::Desktop> size{o->width, o->height};
             const bool resized = size != std::exchange(o->applied, size);
             link::up::Caps caps{};
+            // One that does not take them in place is sent what the encoder
+            // reads off the GPU: applications may use what that can import.
             if (takes(O::encoding::buffer)) caps.formats = o->formats;
+            else caps.video = encoder_.available();
             if (!std::exchange(o->ready, true)) {
                 o->id = next_output_++;
                 r.send<O::events::id>(o->id);
@@ -203,7 +227,7 @@ void Host::bind_presenter(srv::Client& client, std::uint32_t version, id_t id) {
             for (auto w : which) {
                 // Whatever it had of the node, it has not now.
                 o->nodes[w].seen.reset();
-                o->nodes[w].tiled = false;
+                o->nodes[w].base = Output::Told::Base::none;
                 send_frame(output, *o, w);
             }
         });
@@ -350,6 +374,7 @@ void Host::send_frame(const Key& output, Output& o, wm::WindowId window) {
     if (!s || !s->toplevel || !s->content) return;
     const auto content = s->toplevel->generation;
     auto& told = o.nodes[window];
+    using Base = Output::Told::Base;
     if (output.first->wants_write()) {
         // Still sending an older frame. This one is skipped, not queued, and
         // the application's memory is held for nothing older than it.
@@ -388,10 +413,10 @@ void Host::send_frame(const Key& output, Output& o, wm::WindowId window) {
         const auto bytes = static_cast<std::size_t>(shm->stride) * static_cast<std::size_t>(shm->height - 1) +
                            static_cast<std::size_t>(shm->width) * 4;
         // Its last frame went another way, or was lost: this one stands alone.
-        if (!told.tiled) told.shadow = {};
+        if (told.base != Base::shadow) told.shadow = {};
         // Only the damaged rows are read, when everything else is known to
         // be what was read before.
-        const bool rows = told.tiled && damage && told.read.size() == bytes && told.shadow.width == shm->width &&
+        const bool rows = told.base == Base::shadow && damage && told.read.size() == bytes && told.shadow.width == shm->width &&
                           told.shadow.height == shm->height;
         bool ok = true;
         if (!rows) {
@@ -409,12 +434,9 @@ void Host::send_frame(const Key& output, Output& o, wm::WindowId window) {
             enc = remote::encode(told.shadow, {told.read, shm->width, shm->height, 0, shm->stride, shm->format == Shm::argb8888,
                                                rows ? std::optional<std::span<const remote::Rect>>{*damage} : std::nullopt});
         const auto packed = enc ? remote::to_bytes(*enc) : std::vector<std::byte>{};
-        auto fd = file_of(packed.size(), [&](std::byte* px) {
-            std::memcpy(px, packed.data(), packed.size());
-            return true;
-        });
+        auto fd = file_with(packed);
         if (!fd) {
-            told.tiled = false;  // the shadow is not what the presenter holds
+            told.base = Base::none;  // the shadow is not what the presenter holds
             return std::nullopt;
         }
         auto flags = O::flags::exact;
@@ -422,9 +444,93 @@ void Host::send_frame(const Key& output, Output& o, wm::WindowId window) {
         if (enc->alpha) flags |= O::flags::alpha;
         return Carried{O::encoding::tiles, flags, std::move(fd), static_cast<std::uint32_t>(packed.size()), 0};
     };
+
+    // A GPU buffer, read where it is: the encoder finds what differs from
+    // the last frame it read for this output, which is what the presenter
+    // holds if that one was sent. Asked once a frame.
+    struct Look {
+        DmabufFrame frame;
+        Encoder::Changes changes;
+    };
+    std::optional<std::optional<Look>> looked;
+    const bool gpu_alpha = gpu && (gpu->fourcc == kAr24 || gpu->fourcc == kAb24) && !s->covered(width, height);
+    const auto look = [&]() -> const Look* {
+        if (!looked) {
+            looked.emplace();
+            if (encoder_.available()) {
+                Look l{{gpu->id, width, height, gpu->fourcc, gpu->modifier, {}}, {}};
+                for (const auto& p : gpu->planes) l.frame.planes.push_back({p.fd->get(), p.offset, p.stride});
+                if (!told.stream) told.stream = encoder_.stream();
+                else if (told.base != Base::stream || told.alpha != gpu_alpha) encoder_.refresh(*told.stream);
+                if (auto ch = encoder_.changes(*told.stream, l.frame)) {
+                    l.changes = std::move(*ch);
+                    *looked = std::move(l);
+                }
+            }
+        }
+        return *looked ? &**looked : nullptr;
+    };
+    const auto as_gpu = [&]() -> std::optional<Carried> {
+        const auto* l = look();
+        if (!l) return std::nullopt;
+        const auto& ch = l->changes;
+        std::vector<remote::Rect> changed;
+        const auto cols = static_cast<std::size_t>((width + 63) / 64);
+        for (std::size_t i = 0; i < ch.tiles.size(); ++i)
+            if (ch.tiles[i]) changed.push_back({static_cast<std::int32_t>(i % cols) * 64, static_cast<std::int32_t>(i / cols) * 64, 64, 64});
+        const auto runs = remote::runs(width, height, changed);
+
+        const auto tiles = [&]() -> std::optional<Carried> {
+            std::optional<link::down::Encoded> enc;
+            if (runs.tiles.empty()) enc.emplace();
+            else if (const auto px = encoder_.read(l->frame, runs.rects)) enc = remote::pack(runs, *px, gpu_alpha);
+            if (!enc) return std::nullopt;
+            enc->alpha = gpu_alpha;
+            enc->keyframe = ch.fresh;
+            if (ch.scroll) enc->scroll = link::down::Move{ch.scroll->x, ch.scroll->y, ch.scroll->w, ch.scroll->h, ch.scroll->dy};
+            const auto packed = remote::to_bytes(*enc);
+            auto fd = file_with(packed);
+            if (!fd) return std::nullopt;
+            auto flags = O::flags::exact;
+            if (ch.fresh) flags |= O::flags::alone;
+            if (gpu_alpha) flags |= O::flags::alpha;
+            return Carried{O::encoding::tiles, flags, std::move(fd), static_cast<std::uint32_t>(packed.size()), 0};
+        };
+        const auto video = [&]() -> std::optional<Carried> {
+            const auto v = encoder_.encode(*told.stream, l->frame, false);
+            if (!v) return std::nullopt;
+            auto fd = file_with(std::as_bytes(std::span{v->data}));
+            if (!fd) {
+                encoder_.refresh(*told.stream);  // the next is not predicted from one never sent
+                return std::nullopt;
+            }
+            auto flags = O::flags::exact;
+            if (v->keyframe) flags |= O::flags::alone;
+            return Carried{O::encoding::hevc, flags, std::move(fd), static_cast<std::uint32_t>(v->data.size()), 0};
+        };
+        const bool takes_tiles = std::ranges::find(o.encodings, code(O::encoding::tiles)) != o.encodings.end();
+        const bool takes_video = o.hevc && !gpu_alpha && width >= kFilmed && height >= kFilmed &&
+                                 static_cast<std::uint32_t>(width) <= o.hevc->max_width &&
+                                 static_cast<std::uint32_t>(height) <= o.hevc->max_height;
+        const bool mostly_new = ch.fresh || runs.area * 4 >= static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height);
+        const bool video_first = !takes_tiles || (o.hevc && o.hevc->hardware && mostly_new);
+        std::optional<Carried> made;
+        if (takes_video && video_first) made = video();
+        if (!made && takes_tiles) made = tiles();
+        if (!made && takes_video && !video_first) made = video();
+        return made;
+    };
+
     const auto as_raw = [&]() -> std::optional<Carried> {
-        const auto row = static_cast<std::size_t>(shm->width) * 4, size = row * static_cast<std::size_t>(shm->height);
+        const auto row = static_cast<std::size_t>(width) * 4, size = row * static_cast<std::size_t>(height);
         const auto read = [&](std::byte* px) {
+            if (gpu) {
+                const auto* l = look();
+                const auto all = l ? encoder_.read(l->frame, {{0, 0, width, height}}) : std::nullopt;
+                if (!all || all->size() != size) return false;
+                std::memcpy(px, all->data(), size);
+                return true;
+            }
             bool whole = true;
             for (std::int32_t y = 0; whole && y < shm->height; ++y) {
                 const auto from = static_cast<off_t>(shm->offset) + static_cast<off_t>(y) * shm->stride;
@@ -433,15 +539,12 @@ void Host::send_frame(const Key& output, Output& o, wm::WindowId window) {
             return whole;
         };
         auto flags = O::flags::exact | O::flags::alone;
-        if (shm->format == Shm::argb8888) flags |= O::flags::alpha;
+        if (gpu ? gpu_alpha : shm->format == Shm::argb8888) flags |= O::flags::alpha;
         if (output.first->carried()) {
             std::vector<std::byte> px(size);
             const auto packed = read(px.data()) ? remote::squeeze(px) : std::nullopt;
             if (!packed) return std::nullopt;
-            auto fd = file_of(packed->size(), [&](std::byte* to) {
-                std::memcpy(to, packed->data(), packed->size());
-                return true;
-            });
+            auto fd = file_with(std::as_bytes(std::span{*packed}));
             if (!fd) return std::nullopt;
             return Carried{O::encoding::raw, flags | O::flags::zstd, std::move(fd), static_cast<std::uint32_t>(packed->size()), 0};
         }
@@ -452,16 +555,18 @@ void Host::send_frame(const Key& output, Output& o, wm::WindowId window) {
 
     std::optional<Carried> c;
     for (std::size_t i = 0; !c && i < o.encodings.size(); ++i) {
-        if (o.encodings[i] == code(O::encoding::buffer) && (shm || gpu)) c = in_place();
-        else if (o.encodings[i] == code(O::encoding::tiles) && shm) c = as_tiles();
-        else if (o.encodings[i] == code(O::encoding::raw) && shm) c = as_raw();
+        const auto e = static_cast<O::encoding>(o.encodings[i]);
+        if (e == O::encoding::buffer && (shm || gpu)) c = in_place();
+        else if ((e == O::encoding::tiles || e == O::encoding::hevc) && gpu) c = as_gpu();
+        else if (e == O::encoding::tiles && shm) c = as_tiles();
+        else if (e == O::encoding::raw && (shm || gpu)) c = as_raw();
     }
     told.newest = std::max(told.newest, content);
     if (!c) {
         // It travels in nothing this output takes. The application never
         // waits on a frame that will not be shown.
         told.seen.reset();
-        told.tiled = false;
+        told.base = Base::none;
         free_frames(o, window, told);
         emit(ev::HeadSaid{o.head, link::up::Shown{window, content}});
         return;
@@ -498,7 +603,8 @@ void Host::send_frame(const Key& output, Output& o, wm::WindowId window) {
                                  c->encoding, c->flags, wl::BorrowedFd{c->bytes.get()}, c->size);
     }
     told.seen = s->content_commit;
-    told.tiled = c->encoding == O::encoding::tiles;
+    told.base = looked && *looked ? Base::stream : c->encoding == O::encoding::tiles ? Base::shadow : Base::none;
+    told.alpha = gpu_alpha;
     // A copy holds nothing of the application's memory.
     free_frames(o, window, told);
 }

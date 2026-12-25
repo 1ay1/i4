@@ -7,6 +7,7 @@
 //   conform_control.cpp  a control peer: i4_control_v1, request by request
 //   conform_input.cpp  an input peer and an app: i4_input_v1, edge by edge
 //   conform_presenter.cpp  a presenter and an app: i4_presenter_v1, pixel by pixel
+//   conform_gpu.cpp    GPU buffers of known pixels, for that app
 //   conform_manager.cpp  window managers, an app and a typist: i4_manager_v1
 //   conform_wm.cpp     i4-wm itself, with an app and a typist
 //   conform_app.hpp    the app of those two
@@ -24,6 +25,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -152,6 +154,36 @@ struct Peers {
 /// protocols/i4/i4-presenter-v1.xml says. The session must have no other
 /// window and no head. 0: all as specified.
 [[nodiscard]] int presenter(const std::string& display, const Peers& peers);
+
+/// A dmabuf, as an application attaches one. Its files are closed with it.
+struct GpuBuffer {
+    std::int32_t width = 0, height = 0;
+    std::uint32_t fourcc = 0;
+    std::uint64_t modifier = 0;
+    struct Plane {
+        int fd;
+        std::uint32_t offset, stride;
+    };
+    std::vector<Plane> planes;
+    GpuBuffer() = default;
+    GpuBuffer(const GpuBuffer&) = delete;
+    GpuBuffer& operator=(const GpuBuffer&) = delete;
+    ~GpuBuffer();
+};
+
+/// This machine's first GPU, to make buffers on.
+class Gpu {
+public:
+    Gpu();
+    ~Gpu();
+    /// A new buffer of these pixels (0xAARRGGBB, row by row). Null: there is
+    /// no GPU, or its driver exports no textures.
+    [[nodiscard]] std::unique_ptr<GpuBuffer> buffer(std::int32_t width, std::int32_t height, std::span<const std::uint32_t> argb);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> p_;
+};
 
 // -- the manager -----------------------------------------------------------------
 

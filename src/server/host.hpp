@@ -166,6 +166,11 @@ struct Surface {
     /// wl_surface.set_buffer_scale: buffer pixels per surface unit. Pending
     /// until commit, like everything else the client sets.
     std::int32_t buffer_scale = 1, pending_scale = 1;
+    /// wl_surface.set_opaque_region: rectangles, in surface units, whose
+    /// alpha means nothing.
+    std::vector<remote::Rect> opaque, pending_opaque;
+    /// One of them is the whole of a width x height buffer.
+    [[nodiscard]] bool covered(std::int32_t width, std::int32_t height) const;
     Pending pending;
     Current current;
     std::optional<Toplevel> toplevel;
@@ -409,6 +414,12 @@ private:
         bool ready = false;
         /// i4_output_v1.encoding values, most wanted first.
         std::vector<std::uint32_t> encodings;
+        /// The hevc encoding, if its decoder takes what this server makes.
+        struct Hevc {
+            std::uint32_t max_width, max_height;
+            bool hardware;
+        };
+        std::optional<Hevc> hevc;
         /// The GPU layouts it samples in place (the buffer encoding).
         std::vector<link::up::Format> formats;
         std::uint32_t serial = 0;  // arrangements sent
@@ -430,12 +441,18 @@ private:
             /// The commit its last frame was: Surface::damage says what
             /// changed since. None: it has no frame, or lost it.
             std::optional<std::uint64_t> seen;
-            /// The tiles encoding: what the presenter holds, while its
-            /// last frame went as tiles; and the frame as last read, in
+            /// What the next frame may build on: `shadow`, when the last
+            /// went as tiles from memory; `stream`, when it was read off
+            /// the GPU. Else it stands alone.
+            enum class Base : std::uint8_t { none, shadow, stream } base = Base::none;
+            /// What the presenter holds; and the frame as last read, in
             /// the buffer's own stride.
-            bool tiled = false;
             remote::Canvas shadow;
             std::vector<std::byte> read;
+            /// The same for GPU buffers, and the video of this node.
+            Encoder::StreamPtr stream;
+            /// Alpha meant something in the last frame off the GPU.
+            bool alpha = false;
         };
         std::map<wm::WindowId, Told> nodes;
         /// Application buffers described to it (the buffer encoding), each
@@ -605,6 +622,9 @@ private:
     std::map<Key, std::unique_ptr<Surface>> surfaces_;
     std::map<Key, AnyBuffer> buffers_;
     std::map<Key, Params> params_;
+    /// wl_regions: the rectangles added. One that had any subtracted holds
+    /// none (it is only asked whether it is a whole surface).
+    std::map<Key, std::vector<remote::Rect>> regions_;
 
     // linux-dmabuf: what the heads can sample in place, as the format table
     // the protocol shares by fd (16 bytes per entry: u32 fourcc, u32 pad,

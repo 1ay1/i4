@@ -489,7 +489,7 @@ struct Impl {
         if (!copied) return std::nullopt;
 
         s.frame->pts = s.pts++;
-        keyframe = keyframe || std::exchange(s.force_key, false);
+        keyframe = std::exchange(s.force_key, false) || keyframe;
         s.frame->pict_type = keyframe ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
         if (keyframe) s.frame->flags |= AV_FRAME_FLAG_KEY;
         else s.frame->flags &= ~AV_FRAME_FLAG_KEY;
@@ -644,8 +644,8 @@ struct Impl {
 
         Encoder::Changes out;
         out.tiles.assign(static_cast<std::size_t>(cols) * static_cast<std::size_t>(rows), 0);
-        const bool base = !s.hashes.empty() && s.prev_w == f.width && s.prev_h == f.height &&
-                          !std::exchange(s.forget_prev, false);
+        const bool forget = std::exchange(s.forget_prev, false);
+        const bool base = !forget && !s.hashes.empty() && s.prev_w == f.width && s.prev_h == f.height;
         if (!base) {
             std::ranges::fill(out.tiles, std::uint8_t{1});
             out.fresh = true;

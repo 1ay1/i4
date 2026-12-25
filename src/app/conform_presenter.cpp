@@ -3,7 +3,8 @@
 // The smallest head there is, as protocols/i4/i4-presenter-v1.xml says it:
 // an output that takes raw frames, a map of nodes, `shown` for what it
 // showed. Then the encodings a real head wants: tiles (what changed, and
-// nothing else) and buffer (the application's own memory, in place).
+// nothing else), hevc (a GPU buffer as lossless video) and buffer (the
+// application's own memory, in place).
 // Beside it, in the same process, an application whose every pixel is
 // known: what the presenter is handed must be those pixels, where the
 // window manager put them, and the application must be paced by `shown`
@@ -29,6 +30,7 @@
 #include <i4/wl/shm.hpp>
 
 #include "../remote/tiles.hpp"
+#include "../remote/video.hpp"
 #include "conform.hpp"
 
 namespace i4::conform {
@@ -169,6 +171,7 @@ struct Screen {
     std::vector<Frame> frames = {};
     std::vector<Rect> damage = {};  // since the last frame
     std::map<std::uint32_t, remote::Canvas> canvases = {};
+    std::map<std::uint32_t, std::unique_ptr<remote::Decoder>> decoders = {};
     std::map<std::uint32_t, std::unique_ptr<Described>> buffers = {};
     int described = 0;
 };
@@ -212,6 +215,16 @@ void watch(Owned<O, 1>& output, Screen& s) {
                 f.tile = e->tile;
                 f.tiles = e->tiles;
                 f.bytes.assign(reinterpret_cast<const char*>(canvas.pixels.data()), canvas.pixels.size());
+            }
+        } else if (encoding == O::encoding::hevc) {
+            // A whole picture, and what the next tiles go onto.
+            auto& decoder = s.decoders[node];
+            if (!decoder) decoder = std::make_unique<remote::Decoder>();
+            if (auto p = decoder->decode({link::down::Codec::hevc, any(flags & O::flags::alone), std::move(bytes)}, w, h)) {
+                for (std::size_t i = 0; i + 3 < p->rgba.size(); i += 4) std::swap(p->rgba[i], p->rgba[i + 2]);
+                f.bytes.assign(reinterpret_cast<const char*>(p->rgba.data()), p->rgba.size());
+                const auto px = std::as_bytes(std::span{f.bytes});
+                s.canvases[node] = {w, h, {px.begin(), px.end()}};
             }
         } else if (any(flags & O::flags::zstd)) {
             const auto px = remote::unsqueeze(std::as_bytes(std::span{bytes}), static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4);
@@ -528,6 +541,112 @@ int presenter(const std::string& display, const Peers& peers) {
         }
         out.send<O::requests::destroy>();
         (void)peer->roundtrip();
+    }
+
+    // -- an application on the GPU, and a screen that takes video ----------------
+    if (Gpu gpu_app; const auto probe = gpu_app.buffer(64, 64, std::vector<std::uint32_t>(64 * 64, 0xff000000u))) {
+        // This session has the GPU encoder (or the screens so far, which
+        // sample nothing, would not have it offer linux-dmabuf).
+        (void)app->roundtrip();
+        auto again = Registry<Core>::discover(*app, Proxy<wl_display>{app.get(), 1});
+        if (const auto dmabuf = again.bind<zwp_linux_dmabuf_v1, 3>()) {
+            Screen film{peer.get()}, soft{peer.get()};
+            const auto screen = [&](Screen& s, const char* name, std::uint32_t hardware) {
+                auto out = own(role.send<P::requests::create_output>(name, std::span<const std::byte>{}));
+                watch(out, s);
+                out.send<O::requests::mode>(800, 600, 120u, 60000u);
+                out.send<O::requests::encoding>(O::encoding::hevc, O::chroma::yuv444, 8u, 8192u, 8192u, hardware);
+                out.send<O::requests::encoding>(O::encoding::tiles, O::chroma::none, 0u, 0u, 0u, 0u);
+                out.send<O::requests::encoding>(O::encoding::raw, O::chroma::none, 0u, 0u, 0u, 0u);
+                out.send<O::requests::ready>();
+                return out;
+            };
+            auto out = screen(film, "conform-video", 1u);
+            auto slow = screen(soft, "conform-software", 0u);
+            const auto& vf = film.frames;
+            const auto& sf = soft.frames;
+            expect(until(both, [&] { return !vf.empty() && !sf.empty(); }) && vf[0].encoding == O::encoding::tiles && vf[0].shows(shows),
+                   "a frame in the application's shared memory goes to a screen that prefers video as tiles");
+
+            // Its buffers are as wide as the window, in the driver's layout.
+            std::vector<std::unique_ptr<GpuBuffer>> memory;
+            std::vector<Owned<wl_buffer, 1>> gpu_buffers;
+            const auto show_gpu = [&](Rect damage) {
+                std::vector<std::uint32_t> px(static_cast<std::size_t>(width) * static_cast<std::size_t>(height));
+                for (std::int32_t y = 0; y < height; ++y)
+                    for (std::int32_t x = 0; x < width; ++x)
+                        px[static_cast<std::size_t>(y) * static_cast<std::size_t>(width) + static_cast<std::size_t>(x)] = shows(x, y);
+                auto made = gpu_app.buffer(width, height, px);
+                if (!made) return false;
+                using Params = zwp_linux_buffer_params_v1;
+                auto params = own(dmabuf->send<zwp_linux_dmabuf_v1::requests::create_params>());
+                for (std::uint32_t i = 0; i < made->planes.size(); ++i)
+                    params.send<Params::requests::add>(BorrowedFd{made->planes[i].fd}, i, made->planes[i].offset, made->planes[i].stride,
+                                                       static_cast<std::uint32_t>(made->modifier >> 32),
+                                                       static_cast<std::uint32_t>(made->modifier));
+                gpu_buffers.push_back(
+                    own(params.send<Params::requests::create_immed>(width, height, made->fourcc, static_cast<Params::flags>(0))));
+                memory.push_back(std::move(made));
+                surface.send<wl_surface::requests::attach>(gpu_buffers.back().ref(), 0, 0);
+                surface.send<wl_surface::requests::damage_buffer>(damage[0], damage[1], damage[2], damage[3]);
+                surface.send<wl_surface::requests::commit>();
+                params.send<Params::requests::destroy>();
+                return true;
+            };
+            const auto next = [&](Rect damage) {
+                const auto v = vf.size(), s = sf.size(), r = frames.size();
+                return show_gpu(damage) && until(both, [&] { return vf.size() > v && sf.size() > s && frames.size() > r; });
+            };
+            const auto is = [&](const Frame& f, O::encoding e, bool alone, bool alpha = false) {
+                return f.node == node && f.encoding == e && f.width == width && f.height == height && any(f.flags & O::flags::exact) &&
+                       any(f.flags & O::flags::alone) == alone && any(f.flags & O::flags::alpha) == alpha;
+            };
+
+            // The layout has an alpha byte; the application says it means nothing.
+            auto region = own(compositor->send<wl_compositor::requests::create_region>());
+            region.send<wl_region::requests::add>(0, 0, width, height);
+            surface.send<wl_surface::requests::set_opaque_region>(region.ref());
+            ++picture, patched = 0;
+            expect(next(all) && is(vf.back(), O::encoding::hevc, true), "an opaque window's GPU buffer is sent as video, alone");
+            expect(vf.back().shows(shows), "which decodes to the application's pixels, every one");
+            std::printf("        (%zu bytes, of %zu)\n", vf.back().carried, vf.back().bytes.size());
+            expect(raw(frames.back()) && frames.back().shows(shows), "a screen that takes only raw is sent the same pixels, read off the GPU");
+            expect(is(sf.back(), O::encoding::tiles, true) && sf.back().shows(shows),
+                   "and one that decodes video in software is sent them as tiles");
+
+            patched = picture + 1000;
+            expect(next(kPatch) && is(vf.back(), O::encoding::tiles, false) && vf.back().damage == std::vector<Rect>{kPatch} &&
+                       vf.back().tiles.size() == 1 && vf.back().shows(shows),
+                   "a small change is one tile, onto the picture the video left");
+            expect(is(sf.back(), O::encoding::tiles, false) && sf.back().tiles.size() == 1 && sf.back().shows(shows),
+                   "on the other screen too");
+            ++picture, patched = 0;
+            expect(next(all) && is(vf.back(), O::encoding::hevc, false) && vf.back().shows(shows),
+                   "a new picture is video again, from the last video frame, and exact");
+            const auto v = vf.size();
+            out.send<O::requests::refresh>(node, 0u);
+            expect(until(both, [&] { return vf.size() > v; }) && is(vf.back(), O::encoding::hevc, true) && vf.back().shows(shows),
+                   "refresh is answered with video that stands alone");
+
+            // The whole window may be seen through again: video has no alpha.
+            surface.send<wl_surface::requests::set_opaque_region>(Ref<wl_region>{});
+            ++picture;
+            expect(next(all) && is(vf.back(), O::encoding::tiles, true, true) && vf.back().shows(shows),
+                   "a window that may be seen through is sent as tiles, with its alpha");
+
+            // Back to shared memory, for the screens that follow.
+            paint(false);
+            expect(until(both, [&] { return vf.back().shows(shows) && frames.back().shows(shows); }) &&
+                       is(vf.back(), O::encoding::tiles, true),
+                   "an application that leaves the GPU is sent as tiles, which stand alone");
+            out.send<O::requests::destroy>();
+            slow.send<O::requests::destroy>();
+            (void)peer->roundtrip();
+        } else {
+            std::printf("  skip  video: this session has no GPU encoder\n");
+        }
+    } else {
+        std::printf("  skip  video: no GPU here that can export a texture\n");
     }
 
     // -- a screen that takes the application's memory in place -------------------

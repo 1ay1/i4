@@ -119,7 +119,7 @@ if(I4_WITH_SESSION)
                           PRIVATE i4_warnings ${CMAKE_DL_LIBS})
 
     # The GPU encoder, and the hundred libraries under it: opened by i4d only
-    # when a head can come over a network (encoder.hpp).
+    # when a head or a peer can come over a network (encoder.hpp).
     add_library(i4-encoder MODULE src/server/encoder.cpp)
     set_target_properties(i4-encoder PROPERTIES PREFIX "")
     target_link_libraries(i4-encoder PRIVATE i4::link i4_warnings PkgConfig::AV PkgConfig::GPU ${CMAKE_DL_LIBS})
@@ -133,8 +133,9 @@ if(I4_WITH_SESSION)
     # i4-conform: a real i4d, a simulated link, a head with no screen.
     add_executable(i4-conform src/app/conform.cpp src/app/conform_echo.cpp src/app/conform_net.cpp
                    src/app/conform_head.cpp src/app/conform_control.cpp src/app/conform_input.cpp
-                   src/app/conform_presenter.cpp src/app/conform_manager.cpp src/app/conform_wm.cpp src/app/conform_race.cpp)
-    target_link_libraries(i4-conform PRIVATE i4_transport i4_remote i4::wl_client i4_warnings)
+                   src/app/conform_presenter.cpp src/app/conform_gpu.cpp src/app/conform_manager.cpp src/app/conform_wm.cpp
+                   src/app/conform_race.cpp)
+    target_link_libraries(i4-conform PRIVATE i4_transport i4_remote i4::wl_client i4_warnings PkgConfig::GPU)
     add_dependencies(i4-conform i4d i4-watch)
 
     # i4-watch talks to a session on this machine (its link socket, and its

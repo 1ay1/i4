@@ -1,7 +1,7 @@
 # i4d as an open display server
 
-**Status: the protocol is written and its four roles are served (no video
-yet), and i4-head can use them on one machine (`--peers`).** The four roles are specified in
+**Status: the protocol is written and its four roles are served, and i4-head
+can use them on one machine (`--peers`).** The four roles are specified in
 `protocols/i4/` (XML, plus `README.md` for how messages are carried and for
 what is served short of the XML), validated by
 `wayland-scanner`, compiled as libwayland's own generated C (a ctest), and
@@ -572,12 +572,14 @@ Each step leaves ctest green and i4-head working.
    client and no longer a head. `i4_input_v1` is served too (keys, exact
    and coarse modifiers, both kinds of keymap, pointer, wheel, the cursor's
    look; `i4-conform --input`), and so is `i4_presenter_v1`: the scene as
-   nodes, and each frame as `raw`, as `tiles`, or in place as `buffer` (a
-   wl_shm pool or a GPU buffer), after the application's damage
-   (`i4-conform --presenter` checks the pixels one by one). All of it
+   nodes, and each frame as `raw`, as `tiles`, as lossless `hevc`, or in
+   place as `buffer` (a wl_shm pool or a GPU buffer), after the
+   application's damage (`i4-conform --presenter` checks the pixels one by
+   one). All of it
    crosses a network as well, over the sealed TCP link in the control and
-   blob lanes (`i4d --peers-remote`, `i4-conform --across`). Next: video,
-   and the datagram lane (`protocols/i4/README.md`). i4-head cannot move
+   blob lanes (`i4d --peers-remote`, `i4-conform --across`). Next: the
+   datagram lane (`protocols/i4/README.md`); `h264`, `av1` and 4:2:0 come
+   with the codec profiles of step 9. i4-head cannot move
    yet: what it asks of the session (`up::Request`, against its replica of
    `wm::State`) becomes a manager's commits in step 5.
 4. ~~Split `session.cpp`~~ Done: the scene store is `src/server/desk.cpp`,
@@ -604,8 +606,8 @@ Each step leaves ctest green and i4-head working.
    command. A real one is run on a compositor nobody sees by
    `tools/headless.sh` (ctest `headless_head`).
    Next: make that the default once it has been lived with. Across a
-   network it needs video and the datagram lane first (step 3), so the old
-   link goes only after those.
+   network it needs the datagram lane first (step 3), and a head that
+   decodes what it is sent there, so the old link goes only after those.
 6. The server's frame clock, pacing and rate control; the control tail;
    adaptive parity.
 7. Nodes: subsurfaces, popups, layer-shell, decorations.

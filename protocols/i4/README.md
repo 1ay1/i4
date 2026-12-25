@@ -1,7 +1,7 @@
 # The i4 link protocol
 
-**Status: all four roles are served** (the presenter with the raw, tiles and
-buffer encodings, no video yet). These files define the protocol
+**Status: all four roles are served** (the presenter with the raw, tiles,
+buffer and hevc encodings). These files define the protocol
 `docs/DESIGN.md` describes.
 i4d serves them on its peers' socket (below), and with `--peers-remote
 tcp:HOST:PORT` across a network, in the control and blob lanes over TCP; no
@@ -63,17 +63,22 @@ Not yet as the input XML says, each for want of something not built:
 
 A frame goes to an output in the first encoding it named that the frame can
 travel in: `buffer` (a wl_shm pool, or a GPU buffer in a layout the output
-named with `format`), `tiles`, `raw`; the application's damage since that
-output's last frame comes before it.
+named with `format`), `tiles`, `hevc`, `raw`; the application's damage since
+that output's last frame comes before it. An output that named both `tiles`
+and `hevc` is sent `hevc` when most of an opaque window is new and its
+decoder is `hardware`, and `tiles` otherwise, whichever it named first.
 
 Not yet as the presenter XML says:
 
-- No video encoding is produced. An output that names one is sent the next
-  encoding it named.
-- A GPU buffer is read by nobody in i4d, so it reaches an output only in
-  place. Applications are offered GPU layouts only while every output
-  samples them; a GPU buffer made before an output that cannot sample it
-  joined is not shown there.
+- `hevc` is the one video produced: lossless 4:4:4, 8 bits, so it is always
+  `exact`. It takes an NVIDIA GPU. An output that names another video, or
+  `hevc` with 4:2:0, is sent the next encoding it named.
+- Only a session that peers or heads can reach over a network
+  (`--peers-remote`, `--remote`) reads GPU buffers, and only with that GPU.
+  In any other, one reaches an output only in place: applications are
+  offered GPU layouts only while every output samples them, and a GPU
+  buffer made before an output that cannot sample it joined is not shown
+  there.
 - The session's one output is as big as the last `mode` any presenter made
   ready, for all of them. `scale` is recorded and ignored: it is 1.
 - What a later `ready` adds (an encoding, a `format`) stays: nothing an
