@@ -89,6 +89,9 @@ if(TARGET i4-conform)
     # And as an input peer, beside an application: i4_input_v1 as its XML says.
     add_test(NAME conform_input COMMAND i4-conform --input --i4d $<TARGET_FILE:i4d>)
     set_tests_properties(conform_input PROPERTIES TIMEOUT 60)
+    # And as a presenter taking raw frames: i4_presenter_v1 as its XML says.
+    add_test(NAME conform_presenter COMMAND i4-conform --presenter --i4d $<TARGET_FILE:i4d>)
+    set_tests_properties(conform_presenter PROPERTIES TIMEOUT 60)
 endif()
 
 add_subdirectory(wl)

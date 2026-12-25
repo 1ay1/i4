@@ -1,13 +1,13 @@
 # i4d as an open display server
 
 **Status: the protocol is written; the control and input roles are served,
-the manager and the presenter are not yet.** The four roles are specified in
+and the presenter with its raw encoding; the manager is not yet.** The four roles are specified in
 `protocols/i4/` (XML, plus `README.md` for how messages are carried and for
 what is served short of the XML), validated by
 `wayland-scanner`, compiled as libwayland's own generated C (a ctest), and
-compiled into C++ types by the build. i4d serves `i4_control_v1` and
-`i4_input_v1` on a second socket; for everything else, and for all of
-i4-head, i4d still speaks the older link.
+compiled into C++ types by the build. i4d serves `i4_control_v1`,
+`i4_input_v1` and `i4_presenter_v1` on a second socket; i4-head uses none
+of them yet, and for it i4d still speaks the older link.
 `ARCHITECTURE.md`
 describes what runs; this describes where the server is going, and why.
 
@@ -522,8 +522,11 @@ Each step leaves ctest green and i4-head working.
    i3-msg's: `protocols/i4/README.md`), and `i4-watch --run` is a control
    client and no longer a head. `i4_input_v1` is served too (keys, exact
    and coarse modifiers, both kinds of keymap, pointer, wheel, the cursor's
-   look; `i4-conform --input`), though i4-head does not type through it
-   yet. Next: the presenter, then i4-head on all of it.
+   look; `i4-conform --input`), and so is `i4_presenter_v1` as the smallest
+   whole presenter: the scene as nodes and every frame raw (`i4-conform
+   --presenter` checks the pixels one by one). Next: the encodings a real
+   head needs (`buffer`, `tiles`, video) and damage, then i4-head on all of
+   it, then drop the old link and its fingerprint.
 4. Split `session.cpp`: scene store in the server, `wm` behind the manager
    interface, first as an in-process peer inside i4d.
 5. Move the manager into i4-head; ship i4-wm; delete `link/predict`; add the

@@ -273,6 +273,7 @@ public:
     void handle(const fx::Apps& e);
     void handle(const fx::Notice& e);
     void handle(const fx::Told& e);
+    void handle(const fx::Scene& e);
 
 private:
     /// A protocol object, as (client, object id).
@@ -355,6 +356,9 @@ private:
         HeadId id;
         /// The last edge's serial: the next is one more.
         std::optional<std::uint32_t> serial;
+        /// The last edge whose effects were written to clients (see
+        /// HeadConn::input_flushed); 0: none.
+        std::uint64_t flushed = 0;
         /// Its layout and repeat rate; no keymap until it sends one.
         link::up::Keyboard keyboard;
         /// keymap_names: the keymap built here, which `mods` are masks in.
@@ -369,6 +373,38 @@ private:
     void send_cursor(const Key& device, const link::down::Cursor& c);
     /// What publish_cursor last said: a new device is told at once.
     link::down::Cursor cursor_;
+
+    // peers: i4_presenter_v1 (host_presenter.cpp)
+    void bind_presenter(srv::Client& c, std::uint32_t version, id_t id);
+    /// An i4_output_v1. To the session it is a head that said Hello and
+    /// samples nothing in place: it is sent the scene (fx::Scene) as nodes
+    /// and every frame as raw bytes, a copy.
+    struct Output {
+        HeadId head;
+        std::uint32_t id = 0;  // its name in the session; 0 until ready
+        std::string name;
+        std::int32_t width = 0, height = 0;
+        std::uint32_t scale = 120, refresh = 60000;
+        bool raw = false, ready = false;
+        std::uint32_t serial = 0;  // arrangements sent
+        struct Told {
+            fx::Node node;
+            std::int32_t order = 0;
+            /// Frames sent of it, and which content each was: shown names
+            /// a frame by the first.
+            std::uint32_t generation = 0;
+            std::map<std::uint32_t, std::uint64_t> sent;
+        };
+        std::map<wm::WindowId, Told> nodes;
+    };
+    std::map<Key, Output> presenters_;
+    std::uint32_t next_output_ = 1;
+    /// What the session last said to draw (fx::Scene).
+    std::vector<fx::Node> scene_;
+    /// Bring `o` up to scene_: what changed, then `scene`.
+    void send_scene(const Key& output, Output& o);
+    void send_frame_raw(const Key& output, Output& o, wm::WindowId window);
+    void drop_output(const Key& output);
     std::map<std::uint64_t, Registration> peer_regs_;
     /// Every bound i4_control_v1, and those that asked for the app list.
     std::vector<Key> controls_, app_watchers_;

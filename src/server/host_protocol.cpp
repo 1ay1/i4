@@ -391,6 +391,8 @@ std::map<HeadId, std::uint64_t> Host::inputs_sent() const {
     std::map<HeadId, std::uint64_t> out;
     for (const auto& [id, h] : heads_)
         if (h.input_flushed != 0) out.emplace(id, h.input_flushed);
+    for (const auto& [device, d] : devices_)
+        if (d.flushed != 0) out.emplace(d.id, d.flushed);
     return out;
 }
 

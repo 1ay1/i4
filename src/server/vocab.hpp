@@ -120,6 +120,20 @@ struct Apps { std::vector<link::App> apps; };
 struct Notice { std::string text; };
 /// The window manager's answer to ev::Tell.
 struct Told { std::uint64_t ticket; std::string body; };
+/// A rectangle of pixels on the output: a window's surface, where the
+/// window manager put it (i4_output_v1's node). `border` is the line
+/// around `rect`, in pixels; `focused` says which colour it is.
+struct Node {
+    wm::WindowId window;
+    Rect<space::Desktop> rect;
+    bool shown = true;
+    bool focused = false;
+    std::int32_t border = 0;
+    friend bool operator==(const Node&, const Node&) = default;
+};
+/// Everything a presenter draws, lowest first; then what is hidden but
+/// kept sized (background tabs, other workspaces). Sent when it changes.
+struct Scene { std::vector<Node> nodes; };
 }  // namespace fx
 
 // The effect rows. Named `do_*` so they can never collide with POSIX
@@ -143,6 +157,7 @@ using do_spawn = jaal::pure_fx<fx::Spawn, "i4d.spawn">;
 using do_apps = jaal::pure_fx<fx::Apps, "i4d.apps">;
 using do_notice = jaal::pure_fx<fx::Notice, "i4d.notice">;
 using do_told = jaal::pure_fx<fx::Told, "i4d.told">;
+using do_scene = jaal::pure_fx<fx::Scene, "i4d.scene">;
 
 }  // namespace i4::server
 

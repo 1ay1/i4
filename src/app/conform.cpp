@@ -5,6 +5,7 @@
 //   i4-conform --encode WxH [--keys N]
 //   i4-conform --control [--i4d PATH] [--keep]
 //   i4-conform --input [--i4d PATH] [--keep]
+//   i4-conform --presenter [--i4d PATH] [--keep]
 //
 // Starts a real i4d on private sockets, an app that answers every key with
 // a frame (conform_echo.cpp), and a head with no screen (conform_head.cpp),
@@ -24,7 +25,8 @@
 // --control starts the same i4d and speaks i4_control_v1 to it as a peer
 // (conform_control.cpp): every request, every answer the protocol promises.
 // --input does the same for i4_input_v1, with an application beside the
-// peer to say what it was told (conform_input.cpp).
+// peer to say what it was told (conform_input.cpp); --presenter for
+// i4_presenter_v1, with an application of known pixels (conform_presenter.cpp).
 
 #include <fcntl.h>
 #include <signal.h>
@@ -329,7 +331,7 @@ int latency(int keys, const std::string& which, std::chrono::microseconds draw, 
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool want_latency = false, want_control = false, want_input = false, check = false, keep = false;
+    bool want_latency = false, want_control = false, want_input = false, want_presenter = false, check = false, keep = false;
     int keys = 200, enc_w = 0, enc_h = 0;
     long draw_us = 0;
     std::string which = "local,remote,lan,wifi,mobile", i4d = beside_me("i4d");
@@ -338,6 +340,7 @@ int main(int argc, char** argv) {
         if (a == "--latency") want_latency = true;
         else if (a == "--control") want_control = true;
         else if (a == "--input") want_input = true;
+        else if (a == "--presenter") want_presenter = true;
         else if (a == "--check") check = true;
         else if (a == "--keep") keep = true;
         else if (a == "--keys" && i + 1 < argc) keys = std::max(1, std::atoi(argv[++i]));
@@ -347,10 +350,10 @@ int main(int argc, char** argv) {
         else if (a == "--encode" && i + 1 < argc) std::sscanf(argv[++i], "%dx%d", &enc_w, &enc_h);
     }
     if (enc_w > 0 && enc_h > 0) return encode_cost(enc_w, enc_h, std::min(keys, 500));
-    if (!want_latency && !want_control && !want_input) {
+    if (!want_latency && !want_control && !want_input && !want_presenter) {
         std::fprintf(stderr, "usage: i4-conform --latency [--keys N] [--net local,remote,lan,wifi,mobile] [--draw-us N] [--check] "
                              "[--i4d PATH] [--keep]\n       i4-conform --encode WxH [--keys N]\n"
-                             "       i4-conform --control [--i4d PATH] [--keep]\n       i4-conform --input [--i4d PATH] [--keep]\n");
+                             "       i4-conform --control [--i4d PATH] [--keep]\n       i4-conform --input [--i4d PATH] [--keep]\n       i4-conform --presenter [--i4d PATH] [--keep]\n");
         return 2;
     }
     ::signal(SIGPIPE, SIG_IGN);
@@ -370,6 +373,14 @@ int main(int argc, char** argv) {
         const auto daemon = start(i4d, keep);
         if (!daemon) return 2;
         const int r = input(kDisplay);
+        if (r != 0) print_file(daemon->dir + "/i4d.log");
+        if (keep) std::printf("logs kept in %s\n", daemon->dir.c_str());
+        if (r != 0) return r;
+    }
+    if (want_presenter) {
+        const auto daemon = start(i4d, keep);
+        if (!daemon) return 2;
+        const int r = presenter(kDisplay);
         if (r != 0) print_file(daemon->dir + "/i4d.log");
         if (keep) std::printf("logs kept in %s\n", daemon->dir.c_str());
         if (r != 0) return r;

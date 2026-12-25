@@ -147,6 +147,7 @@ void Host::flush() {
     peers_.flush_clients();
     // Clients have now been sent everything applied so far.
     for (auto& [id, h] : heads_) h.input_flushed = h.next_input - 1;
+    for (auto& [device, d] : devices_) d.flushed = d.serial.value_or(0);
     std::vector<HeadId> ids;
     for (const auto& [id, h] : heads_) ids.push_back(id);
     for (auto id : ids) {
@@ -277,6 +278,10 @@ void Host::handle(const fx::Drop& e) {
 }
 
 void Host::handle(const fx::Share& e) {
+    // A presenter's output takes a copy, as bytes (host_presenter.cpp).
+    for (auto& [output, o] : presenters_)
+        if (o.ready && std::ranges::find(e.to, o.head) != e.to.end()) send_frame_raw(output, o, e.window);
+
     auto* s = surface(e.window);
     if (!s || !s->toplevel || !s->content) return;
     auto b = buffers_.find({s->client, *s->content});

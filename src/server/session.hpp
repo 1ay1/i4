@@ -51,6 +51,8 @@ struct Session {
     struct Model {
         link::Server session;
         wm::Arrangement arranged;
+        /// What presenters were last told to draw (fx::Scene).
+        std::vector<fx::Node> scene;
         std::map<wm::WindowId, Told> told;
         std::map<wm::WindowId, std::uint64_t> generation;
         std::optional<wm::WindowId> keyboard;
@@ -84,7 +86,7 @@ struct Session {
     using Msg = Event;
     using Cmd = jaal::Cmd<Msg, do_configure, do_close, do_keyboard_focus, do_pointer_at, do_key, do_button, do_send,
                           do_share, do_frames_done, do_release, do_formats, do_drop, do_spawn, do_keyboard,
-                          do_modifiers, do_scroll, do_apps, do_notice, do_told>;
+                          do_modifiers, do_scroll, do_apps, do_notice, do_told, do_scene>;
 
     /// Scan the .desktop files off the loop; they arrive as ev::AppsFound.
     static Cmd init(Model& m);

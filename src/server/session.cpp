@@ -36,6 +36,20 @@ void sync(Model& m, std::vector<Cmd>& out) {
         for (const auto& t : sc.tiles) tell(t, true);
     for (const auto& t : m.arranged.hidden) tell(t, false);
 
+    // The same arrangement as a display list, for presenters that know no
+    // window manager: each window's surface, lowest first.
+    std::vector<fx::Node> scene;
+    const auto node = [&](const wm::Tile& t, bool shown) {
+        scene.push_back({t.window, t.content, shown, t.focused, t.content.origin.x - t.frame.origin.x});
+    };
+    for (const auto& sc : m.arranged.screens)
+        for (const auto& t : sc.tiles) node(t, true);
+    for (const auto& t : m.arranged.hidden) node(t, false);
+    if (scene != m.scene) {
+        m.scene = scene;
+        out.push_back(fx::Scene{std::move(scene)});
+    }
+
     if (m.arranged.keyboard_focus != m.keyboard) {
         m.keyboard = m.arranged.keyboard_focus;
         out.push_back(fx::KeyboardFocus{m.keyboard});

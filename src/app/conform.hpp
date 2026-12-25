@@ -6,6 +6,7 @@
 //   conform_head.cpp   a head with no screen: types, and times each answer
 //   conform_control.cpp  a control peer: i4_control_v1, request by request
 //   conform_input.cpp  an input peer and an app: i4_input_v1, edge by edge
+//   conform_presenter.cpp  a presenter and an app: i4_presenter_v1, pixel by pixel
 //   conform.cpp        runs them against a real i4d and judges the numbers
 //
 // Each is one small translation unit with no jaal program and no mayag, so
@@ -118,5 +119,13 @@ struct Typing {
 /// the application is told, as protocols/i4/i4-input-v1.xml says. The
 /// session must have no other window. 0: all as specified.
 [[nodiscard]] int input(const std::string& display);
+
+// -- the presenter ---------------------------------------------------------------
+
+/// Be an application on `display` and a presenter (with an input device)
+/// on i4-peers.<display>: an output that takes raw frames, as
+/// protocols/i4/i4-presenter-v1.xml says. The session must have no other
+/// window and no head. 0: all as specified.
+[[nodiscard]] int presenter(const std::string& display);
 
 }  // namespace i4::conform

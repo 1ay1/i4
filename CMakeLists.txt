@@ -106,7 +106,7 @@ target_link_libraries(i4_session PUBLIC i4::link jaal::jaal PRIVATE i4_warnings)
 
 if(I4_WITH_SESSION)
     add_library(i4_server STATIC src/server/host.cpp src/server/host_protocol.cpp src/server/host_control.cpp
-                src/server/host_input.cpp src/server/keyboard.cpp
+                src/server/host_input.cpp src/server/host_presenter.cpp src/server/keyboard.cpp
                 src/server/syncobj.cpp src/server/encoder.cpp)
     target_link_libraries(i4_server PUBLIC i4_session i4_transport i4_remote i4::wl_server PkgConfig::XKB
                           PRIVATE i4_warnings PkgConfig::AV PkgConfig::GPU ${CMAKE_DL_LIBS})
@@ -116,7 +116,8 @@ if(I4_WITH_SESSION)
 
     # i4-conform: a real i4d, a simulated link, a head with no screen.
     add_executable(i4-conform src/app/conform.cpp src/app/conform_echo.cpp src/app/conform_net.cpp
-                   src/app/conform_head.cpp src/app/conform_control.cpp src/app/conform_input.cpp)
+                   src/app/conform_head.cpp src/app/conform_control.cpp src/app/conform_input.cpp
+                   src/app/conform_presenter.cpp)
     target_link_libraries(i4-conform PRIVATE i4_transport i4_remote i4::wl_client i4_warnings)
     add_dependencies(i4-conform i4d i4-watch)
 endif()

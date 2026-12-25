@@ -342,6 +342,38 @@ TEST(an_input_device_types_without_being_a_head) {
     CHECK(keys.size() == 1 && keys.at(0).code == 30 && !keys.at(0).pressed);
 }
 
+TEST(presenters_are_told_the_scene_when_it_changes_and_only_then) {
+    // fx::Scene is i4_output_v1's display list: a node per window, lowest
+    // first, where the window manager put it.
+    H h;
+    h.send(ev::OutputReady{output()});
+    h.record().clear();
+    h.send(ev::Mapped{wm::WindowId{1}, app("a")});
+    auto scene = all<do_scene>(h);
+    CHECK(scene.size() == 1 && scene.at(0).nodes.size() == 1);
+    if (scene.size() == 1 && scene.at(0).nodes.size() == 1) {
+        const auto& n = scene.at(0).nodes.at(0);
+        CHECK(n.window == wm::WindowId{1} && n.shown && n.focused && n.rect.size.width > 0 && n.rect.size.height > 0);
+    }
+    h.send(ev::Mapped{wm::WindowId{2}, app("b")});
+    scene = all<do_scene>(h);
+    CHECK(scene.size() == 1 && scene.at(0).nodes.size() == 2);
+    if (scene.size() == 1 && scene.at(0).nodes.size() == 2) {
+        const auto& n = scene.at(0).nodes;
+        CHECK(n.at(0).rect != n.at(1).rect && n.at(0).focused != n.at(1).focused && n.at(0).shown && n.at(1).shown);
+    }
+    // New pixels move nothing: nothing is said.
+    h.send(ev::Committed{wm::WindowId{1}, 1});
+    CHECK(all<do_scene>(h).empty());
+    // Another workspace: both are hidden, and still there (kept sized).
+    h.send(ev::Tell{1, "command", "workspace 2"});
+    scene = all<do_scene>(h);
+    CHECK(scene.size() == 1 && scene.at(0).nodes.size() == 2 && !scene.at(0).nodes.at(0).shown && !scene.at(0).nodes.at(1).shown);
+    h.send(ev::Unmapped{wm::WindowId{1}});
+    scene = all<do_scene>(h);
+    CHECK(scene.size() == 1 && scene.at(0).nodes.size() == 1 && scene.at(0).nodes.at(0).window == wm::WindowId{2});
+}
+
 TEST(the_cursor_goes_to_every_head_and_to_new_ones_at_once) {
     H h;
     h.send(ev::OutputReady{output()});

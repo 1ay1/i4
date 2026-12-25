@@ -1,11 +1,12 @@
 # The i4 link protocol
 
-**Status: `i4_control_v1` and `i4_input_v1` are served; the manager and the
-presenter are specified, not yet served.** These files define the protocol
-`docs/DESIGN.md` describes. i4d serves the two on its peers' socket (below),
-and `i4-conform --control` and `--input` check them request by request
-against a real i4d. For everything else, and for i4-head's own input, i4d
-and i4-head still speak the older link (`include/i4/link/protocol.hpp`). The
+**Status: `i4_control_v1`, `i4_input_v1` and `i4_presenter_v1` are served
+(the presenter with the raw encoding only); the manager is specified, not
+yet served.** These files define the protocol `docs/DESIGN.md` describes.
+i4d serves the three on its peers' socket (below), and `i4-conform
+--control`, `--input` and `--presenter` check them request by request
+against a real i4d. i4-head does not use them yet: it and i4d still speak
+the older link (`include/i4/link/protocol.hpp`). The
 build turns this XML into C++ types and compiles them with every other
 protocol.
 
@@ -35,6 +36,23 @@ Not yet as the input XML says, each for want of something not built:
 - Every device is at the session's one output, whatever `get_device` names.
 - `repeat` takes effect with the device's keymap, not alone.
 - `warp` and `text_field` are never sent.
+
+Not yet as the presenter XML says:
+
+- Every frame is `raw`, whole, a copy. No `buffer`, `tiles` or video
+  encoding, no `damage` events; `format` is ignored.
+- While a presenter is attached, applications are offered no GPU buffer
+  layout and draw into shm (a dmabuf frame is not read back for it).
+- `mode` is recorded and changes nothing: the session's one output keeps
+  the size i4d was started with, at scale 1.
+- There is no frame clock: an application's frame callback fires on
+  `shown`, as with a head today, and the times in it are not used.
+- Nodes are windows' main surfaces only: no popup, subsurface, layer or
+  decoration nodes (title bars are not drawn). `source` and `settled` are
+  never sent. A border's colours are i3's defaults.
+- `resume` is not honoured (`token` is sent, never accepted), and
+  `refresh` ignores `have`.
+- A frame's `serial` is the arrangement in force when it is sent.
 
 | File | Role | Globals |
 |------|------|---------|
