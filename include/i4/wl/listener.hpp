@@ -22,6 +22,26 @@ namespace detail {
 template <class Events>
 struct HandlerTable;
 
+// Where an event creates an object: the body word its id is in, and that
+// object's events. Known only when every argument before the new_id has a
+// fixed size (true of every event in every protocol here); else none, and
+// the object's descriptors are counted once a handler claims it.
+template <std::size_t Word, class... A>
+struct birth_at {
+    static constexpr Birth value{};
+};
+template <std::size_t Word, class A, class... Rest>
+    requires(A::words != dyn && !is_new_id_v<A>)
+struct birth_at<Word, A, Rest...> : birth_at<Word + A::words, Rest...> {};
+template <std::size_t Word, class I, class... Rest>
+struct birth_at<Word, NewId<I>, Rest...> {
+    static constexpr Birth value{Word, &HandlerTable<typename I::events::all>::shape};
+};
+template <class S>
+struct birth_of;
+template <class... A>
+struct birth_of<Sig<A...>> : birth_at<0, A...> {};
+
 template <class... E>
 struct HandlerTable<List<E...>> {
     static constexpr std::size_t count = sizeof...(E);
@@ -31,6 +51,9 @@ struct HandlerTable<List<E...>> {
     /// event's signature at compile time, so the connection can account for
     /// received fds without knowing anything about the protocol.
     static constexpr std::array<std::size_t, count> fd_counts{fd_count_v<typename E::sig>...};
+    /// The object the message at `opcode` creates, if it creates one.
+    static constexpr std::array<Birth, count> births{birth_of<typename E::sig>::value...};
+    static EventShape shape() { return {fd_counts, births}; }
 
     void invoke(std::uint32_t opcode, wire::Decoder& d) const {
         if (opcode >= count) return;  // unknown event: forward compatible
@@ -45,6 +68,7 @@ struct HandlerTable<List<>> {
     static constexpr std::size_t count = 0;
     std::array<std::function<void(wire::Decoder&)>, 0> slots{};
     static constexpr std::array<std::size_t, 0> fd_counts{};
+    static EventShape shape() { return {}; }
     void invoke(std::uint32_t, wire::Decoder&) const {}
 };
 
@@ -92,6 +116,9 @@ public:
         return std::span<const std::size_t>(detail::HandlerTable<events>::fd_counts.data(),
                                             detail::HandlerTable<events>::fd_counts.size());
     }
+    /// That, and which events create an object whose own events the reader
+    /// must be ready for.
+    static EventShape shape() { return detail::HandlerTable<events>::shape(); }
 
 private:
     // Produce a readable error when the lambda's signature does not match.
@@ -120,7 +147,7 @@ public:
             auto l = listener_;
             proxy_.connection()->set_handler(
                 proxy_.id(), [l](const RawEvent& ev) { l->dispatch(ev); },
-                Listener<I>::fd_counts());
+                Listener<I>::shape());
         }
     }
 

@@ -376,26 +376,50 @@ private:
 
     // peers: i4_presenter_v1 (host_presenter.cpp)
     void bind_presenter(srv::Client& c, std::uint32_t version, id_t id);
-    /// An i4_output_v1. To the session it is a head that said Hello and
-    /// samples nothing in place: it is sent the scene (fx::Scene) as nodes
-    /// and every frame as raw bytes, a copy.
+    /// An i4_output_v1. To the session it is a head that said Hello: it is
+    /// sent the scene (fx::Scene) as nodes, and every frame in the first of
+    /// the encodings it named that this frame can travel in.
     struct Output {
         HeadId head;
         std::uint32_t id = 0;  // its name in the session; 0 until ready
         std::string name;
         std::int32_t width = 0, height = 0;
         std::uint32_t scale = 120, refresh = 60000;
-        bool raw = false, ready = false;
+        bool ready = false;
+        /// i4_output_v1.encoding values, most wanted first.
+        std::vector<std::uint32_t> encodings;
+        /// The GPU layouts it samples in place (the buffer encoding).
+        std::vector<link::up::Format> formats;
         std::uint32_t serial = 0;  // arrangements sent
         struct Told {
             fx::Node node;
             std::int32_t order = 0;
+            /// Its `node` event was sent (a frame may come first).
+            bool announced = false;
             /// Frames sent of it, and which content each was: shown names
             /// a frame by the first.
             std::uint32_t generation = 0;
             std::map<std::uint32_t, std::uint64_t> sent;
+            /// Frames sent in place (the buffer encoding), not yet
+            /// released: the application's memory is still being read.
+            std::map<std::uint32_t, std::uint64_t> held;
+            /// The newest content sent of it, and how far the session has
+            /// been told this output reads nothing of (free_frames).
+            std::uint64_t newest = 0, freed = 0;
+            /// The commit its last frame was: Surface::damage says what
+            /// changed since. None: it has no frame, or lost it.
+            std::optional<std::uint64_t> seen;
+            /// The tiles encoding: what the presenter holds, while its
+            /// last frame went as tiles; and the frame as last read, in
+            /// the buffer's own stride.
+            bool tiled = false;
+            remote::Canvas shadow;
+            std::vector<std::byte> read;
         };
         std::map<wm::WindowId, Told> nodes;
+        /// Application buffers described to it (the buffer encoding), each
+        /// by its i4_buffer_v1.
+        std::map<Key, id_t> buffers;
     };
     std::map<Key, Output> presenters_;
     std::uint32_t next_output_ = 1;
@@ -403,7 +427,16 @@ private:
     std::vector<fx::Node> scene_;
     /// Bring `o` up to scene_: what changed, then `scene`.
     void send_scene(const Key& output, Output& o);
-    void send_frame_raw(const Key& output, Output& o, wm::WindowId window);
+    /// `window`'s content, to `o`.
+    void send_frame(const Key& output, Output& o, wm::WindowId window);
+    /// The i4_buffer_v1 that is `buffer` to `o`, described if it is new to
+    /// it. 0: not memory this output can read in place.
+    id_t describe(const Key& output, Output& o, const Key& buffer, const AnyBuffer& b);
+    /// An application's buffer is going: whoever was shown it in place is told.
+    void buffer_gone(const Key& buffer);
+    /// Tell the session which of `window`'s frames `o` no longer reads:
+    /// all older than the oldest it holds in place.
+    void free_frames(Output& o, wm::WindowId window, Output::Told& told);
     void drop_output(const Key& output);
     std::map<std::uint64_t, Registration> peer_regs_;
     /// Every bound i4_control_v1, and those that asked for the app list.

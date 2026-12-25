@@ -4,6 +4,7 @@
 // what globals exist right now. A compositor built on a library without those
 // hooks ends up polling, which races clients that send a request immediately
 // after connecting. These are the behaviours, tested over a real socket.
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -13,9 +14,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
+#include <i4/wl/listener.hpp>
+#include <i4/wl/proto/i4_presenter_v1.hpp>
 #include <i4/wl/proto/wayland.hpp>
 #include <i4/wl/registry.hpp>
 #include <i4/wl/server/display.hpp>
@@ -536,6 +540,70 @@ static void test_a_slow_client_gets_every_byte_once() {
     ::close(sv[1]);
 }
 
+// ===========================================================================
+// An object the server creates (i4_buffer_v1, by i4_output_v1.buffer) is sent
+// its first events in the same write as the event that created it: before
+// any handler of the client's has run to claim it. Its descriptors must
+// still be counted as its own, or every descriptor after them goes to the
+// wrong event.
+// ===========================================================================
+static void test_a_server_made_object_gets_its_own_descriptors() {
+    std::printf("an object the server makes is sent descriptors at once\n");
+    using O = i4_output_v1;
+    using B = i4_buffer_v1;
+
+    srv::Display display;
+    int sv[2];
+    CHECK(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0);
+    srv::Client* c = display.create_client(sv[0]);
+    auto conn = Connection::adopt(sv[1]);
+    CHECK(c != nullptr && conn != nullptr);
+    if (!c || !conn) return;
+
+    // Two pipes: what is written into one must come out of the descriptor
+    // the client was handed for it, and not the other's.
+    int first[2], second[2];
+    CHECK(::pipe2(first, O_CLOEXEC) == 0 && ::pipe2(second, O_CLOEXEC) == 0);
+    CHECK(::write(first[1], "1", 1) == 1 && ::write(second[1], "2", 1) == 1);
+
+    const wire::id_t oid = conn->allocate_id();
+    auto output = own(Proxy<O, 1>{conn.get(), oid});
+    std::optional<Owned<B, 1>> buffer;
+    std::string order;
+    const auto first_byte = [](BorrowedFd fd) {
+        char ch = '?';
+        if (fd.get() < 0 || ::read(fd.get(), &ch, 1) != 1) ch = '?';
+        if (fd.get() >= 0) ::close(fd.get());
+        return ch;
+    };
+    output.on<O::events::buffer>([&](Ref<B> made) {
+        order += 'b';
+        buffer.emplace(own(Proxy<B, 1>{conn.get(), made.id}));
+        buffer->on<B::events::shm>([&](BorrowedFd fd, std::int32_t, std::int32_t, std::int32_t, std::int32_t, B::shm_format) {
+            order += first_byte(fd);
+        });
+    });
+    output.on<O::events::frame>([&](std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::int32_t, std::int32_t,
+                                    std::uint32_t, O::encoding, O::flags, BorrowedFd fd, std::uint32_t) {
+        order += first_byte(fd);
+    });
+
+    const auto out = c->bind_resource<O, 1>(oid, std::make_shared<srv::RequestListener<O>>(), 1);
+    const wire::id_t bid = out.send<O::events::buffer>();
+    const auto made = srv::NewObject<B>{c, bid, oid}.bind<1>(std::make_shared<srv::RequestListener<B>>());
+    made.send<B::events::shm>(BorrowedFd{first[0]}, 0, 1, 1, 4, B::shm_format::argb8888);
+    out.send<O::events::frame>(1u, 1u, 1u, 0u, 1, 1, 120u, O::encoding::raw, O::flags::exact, BorrowedFd{second[0]}, 4u);
+    CHECK(c->flush());
+
+    pollfd p{conn->fd(), POLLIN, 0};
+    for (int spins = 0; spins < 50 && order.size() < 3; ++spins)
+        if (::poll(&p, 1, 100) > 0 && conn->ready() < 0) break;
+    CHECK(bid >= 0xff000000u);
+    CHECK(order == "b12");
+    std::printf("  heard %s (the buffer, its memory, the frame's)\n", order.c_str());
+    for (int fd : {first[0], first[1], second[0], second[1]}) ::close(fd);
+}
+
 int main() {
     std::printf("i4::wl server conformance\n\n");
     test_client_created_hook();
@@ -549,6 +617,7 @@ int main() {
     test_no_event_outruns_the_client();
     test_delete_id_only_for_client_ids();
     test_a_slow_client_gets_every_byte_once();
+    test_a_server_made_object_gets_its_own_descriptors();
     std::printf("\n%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

@@ -175,16 +175,15 @@ public:
     }
     /// Register an object's handler.
     ///
-    /// `fd_counts` is the per-opcode number of descriptors that event carries,
-    /// read off the interface's signatures at compile time. The reader thread
-    /// needs it to know how many fds belong to a message it is routing, which
-    /// it must do WITHOUT running the handler.
-    void set_handler(wire::id_t id, RawHandler h,
-                     std::span<const std::size_t> fd_counts = {}) {
+    /// `shape` is the per-opcode number of descriptors that event carries
+    /// (and which events create objects), read off the interface's
+    /// signatures at compile time. The reader thread needs it to know how
+    /// many fds belong to a message it is routing, which it must do WITHOUT
+    /// running the handler.
+    void set_handler(wire::id_t id, RawHandler h, EventShape shape = {}) {
         std::lock_guard lock(state_mutex_);
         handlers_[id] = std::move(h);
-        if (!fd_counts.empty())
-            fd_counts_[id].assign(fd_counts.begin(), fd_counts.end());
+        if (!shape.fd_counts.empty()) shapes_[id] = shape;
     }
 
     // -- outgoing -----------------------------------------------------------
@@ -424,9 +423,10 @@ private:
     /// with reader_mutex_ held, so exactly one thread is ever inside it.
     int route_incoming();
 
-    /// How many fds the event for (object, opcode) carries. Known from the
-    /// listener's signature; 0 when no handler is registered.
-    std::size_t fd_count_for(wire::id_t object, std::uint32_t opcode) const;
+    /// How many fds `ev` carries: known from its object's listener, or, for
+    /// an object the server created, from the event that created it (which
+    /// this notes, when `ev` is one). 0 for an object nobody described.
+    std::size_t account(const RawEvent& ev);
 
     /// Release ids the server confirmed via delete_id. Deferred until after
     /// handlers run, so a one-shot object's final event is not orphaned.
@@ -461,7 +461,7 @@ private:
     ProtocolError protocol_error_;
     IdAllocator ids_;
     std::unordered_map<wire::id_t, RawHandler> handlers_;
-    std::unordered_map<wire::id_t, std::vector<std::size_t>> fd_counts_;
+    std::unordered_map<wire::id_t, EventShape> shapes_;
     std::unordered_map<wire::id_t, std::shared_ptr<EventQueue>> object_queue_;
     std::unordered_map<wire::id_t, void*> user_data_;
     std::unordered_map<wire::id_t, const char* const*> tags_;

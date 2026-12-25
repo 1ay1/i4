@@ -338,7 +338,7 @@ int Connection::route_incoming() {
         // connection, not to any application queue, and must take effect
         // before any thread observes the consequences.
         if (!handle_display_event(ev)) {
-            const std::size_t nfds = fd_count_for(object, opcode);
+            const std::size_t nfds = account(ev);
 
             std::shared_ptr<EventQueue> q;
             {
@@ -368,11 +368,27 @@ int Connection::route_incoming() {
     return routed;
 }
 
-std::size_t Connection::fd_count_for(wire::id_t object, std::uint32_t opcode) const {
+std::size_t Connection::account(const RawEvent& ev) {
     std::lock_guard lock(state_mutex_);
-    auto it = fd_counts_.find(object);
-    if (it == fd_counts_.end() || opcode >= it->second.size()) return 0;
-    return it->second[opcode];
+    auto it = shapes_.find(ev.object);
+    if (it == shapes_.end()) return 0;
+    const EventShape shape = it->second;  // a copy: noting a birth may rehash
+    // An event that creates an object: the events that follow, in this very
+    // read, may be the new object's, and may carry descriptors. The id is
+    // the server's to reuse once the client destroyed what it last named.
+    if (ev.opcode < shape.births.size())
+        if (const Birth& b = shape.births[ev.opcode]; b.shape && b.word < ev.body.size()) {
+            const wire::id_t born = ev.body[b.word];
+            shapes_[born] = b.shape();
+            zombies_.erase(born);
+            // Its events run where its creator's do, or they could run
+            // before the handler that claims it.
+            if (auto q = object_queue_.find(ev.object); q != object_queue_.end()) {
+                auto queue = q->second;
+                object_queue_[born] = std::move(queue);
+            }
+        }
+    return ev.opcode < shape.fd_counts.size() ? shape.fd_counts[ev.opcode] : 0;
 }
 
 // Kept for the single-threaded path: read, route, then dispatch the default
@@ -430,7 +446,7 @@ void Connection::reclaim_retired_ids() {
         // rejects with "invalid arguments" on the next use, far from here.
         if (zombies_.erase(id) == 0) continue;
         handlers_.erase(id);
-        fd_counts_.erase(id);
+        shapes_.erase(id);
         object_queue_.erase(id);
         ids_.release(id);
     }

@@ -142,6 +142,38 @@ TEST(malformed_updates_leave_the_canvas_alone) {
     CHECK(canvas.pixels == before || canvas.pixels.size() == before.size());
 }
 
+TEST(an_update_is_the_same_update_as_the_bytes_of_a_frame) {
+    // i4_output_v1.frame in the tiles encoding: a keyframe, then a scroll.
+    Pool a{200, 150, 0, 0}, b{200, 150, 0, 0};
+    a.fill(31);
+    for (std::int32_t y = 0; y < 130; ++y) std::memcpy(b.px(0, y), a.px(0, y + 20), 200 * 4);
+    remote::Canvas shadow, canvas;
+    const auto key = *remote::encode(shadow, a.src());
+    const auto moved = *remote::encode(shadow, b.src());
+    CHECK(moved.scroll.has_value());
+    for (const auto& e : {key, moved}) {
+        const auto bytes = remote::to_bytes(e);
+        const auto back = remote::from_bytes(bytes, e.alpha, e.keyframe);
+        CHECK(back.has_value() && *back == e);
+        if (back) CHECK(remote::apply(canvas, a.w, a.h, *back));
+        // Cut anywhere before its pixels, it is refused, not half read.
+        for (std::size_t n = 0; n < bytes.size() - e.data.size(); ++n)
+            CHECK(!remote::from_bytes(std::span{bytes}.first(n), e.alpha, e.keyframe).has_value());
+    }
+    CHECK(canvas.pixels == tight(b));
+
+    auto bytes = remote::to_bytes(key);
+    auto bad = bytes;
+    bad[0] = std::byte{4}, bad[1] = std::byte{0};  // a tile of 4 pixels
+    CHECK(!remote::from_bytes(bad, true, true).has_value());
+    bad = bytes;
+    bad[2] = std::byte{2};  // a flag nobody defined
+    CHECK(!remote::from_bytes(bad, true, true).has_value());
+    bad = bytes;
+    bad[7] = std::byte{0x7f};  // more tiles than there are bytes
+    CHECK(!remote::from_bytes(bad, true, true).has_value());
+}
+
 TEST(a_scroll_moves_rows_then_paints_the_revealed_tiles) {
     // A terminal printing: everything moves up 20 rows, a new line appears at
     // the bottom. The head holds frame A; it gets a move + the bottom tiles.

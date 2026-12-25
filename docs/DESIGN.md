@@ -513,8 +513,8 @@ Each step leaves ctest green and i4-head working.
    link, against today's code.~~ Done, and the encoder is given the
    client's damage. Still open from it: turn `--check` on in ctest, once
    it has been run on a quiet machine.
-3. Put the link on the Wayland wire: generate its types from the XML, serve
-   it from `wl`, drop the fingerprint. Messages still mean what they mean today.
+3. Put the link on the Wayland wire: generate its types from the XML and
+   serve it from `wl`, beside the old link.
    Begun: i4d has the second socket (`i4-peers.<display>`, mode 0600, no
    application global on it and no i4 global on the applications') and
    serves `i4_control_v1` there; `i4-conform --control` is its test.
@@ -522,14 +522,18 @@ Each step leaves ctest green and i4-head working.
    i3-msg's: `protocols/i4/README.md`), and `i4-watch --run` is a control
    client and no longer a head. `i4_input_v1` is served too (keys, exact
    and coarse modifiers, both kinds of keymap, pointer, wheel, the cursor's
-   look; `i4-conform --input`), and so is `i4_presenter_v1` as the smallest
-   whole presenter: the scene as nodes and every frame raw (`i4-conform
-   --presenter` checks the pixels one by one). Next: the encodings a real
-   head needs (`buffer`, `tiles`, video) and damage, then i4-head on all of
-   it, then drop the old link and its fingerprint.
+   look; `i4-conform --input`), and so is `i4_presenter_v1`: the scene as
+   nodes, and each frame as `raw`, as `tiles`, or in place as `buffer` (a
+   wl_shm pool or a GPU buffer), after the application's damage
+   (`i4-conform --presenter` checks the pixels one by one). Next: video,
+   and the carriers across a network (the lanes in
+   `protocols/i4/README.md`). i4-head cannot move yet: what it asks of the
+   session today (`up::Request`, against its replica of `wm::State`) has no
+   role to go to until the manager is one.
 4. Split `session.cpp`: scene store in the server, `wm` behind the manager
    interface, first as an in-process peer inside i4d.
-5. Move the manager into i4-head; ship i4-wm; delete `link/predict`; add the
+5. Move the manager into i4-head, and i4-head onto the four roles; drop the
+   old link and its fingerprint; ship i4-wm; delete `link/predict`; add the
    layering rule. Commit stamps and `expect` land here, with the manager.
 6. The server's frame clock, pacing and rate control; the control tail;
    adaptive parity.

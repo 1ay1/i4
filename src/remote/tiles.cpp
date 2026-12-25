@@ -408,4 +408,75 @@ std::optional<link::down::Encoded> pack(const Runs& r, std::span<const std::byte
     return e;
 }
 
+// -- as bytes (protocols/i4/README.md, "Frame encodings": tiles) ------------------
+
+namespace {
+
+void put16(std::vector<std::byte>& out, std::uint16_t v) {
+    out.push_back(static_cast<std::byte>(v & 0xff));
+    out.push_back(static_cast<std::byte>(v >> 8));
+}
+void put32(std::vector<std::byte>& out, std::uint32_t v) {
+    for (int i = 0; i < 4; ++i) out.push_back(static_cast<std::byte>((v >> (8 * i)) & 0xff));
+}
+
+/// Little-endian words off the front of `in`; `ok` goes false past its end.
+struct Cursor {
+    std::span<const std::byte> in;
+    bool ok = true;
+    std::uint32_t take(std::size_t n) {
+        if (in.size() < n) {
+            ok = false;
+            in = {};
+            return 0;
+        }
+        std::uint32_t v = 0;
+        for (std::size_t i = 0; i < n; ++i) v |= std::to_integer<std::uint32_t>(in[i]) << (8 * i);
+        in = in.subspan(n);
+        return v;
+    }
+};
+
+}  // namespace
+
+std::vector<std::byte> to_bytes(const link::down::Encoded& e) {
+    std::vector<std::byte> out;
+    out.reserve(32 + e.tiles.size() * 4 + e.data.size());
+    put16(out, static_cast<std::uint16_t>(e.tile));
+    put16(out, e.scroll ? 1 : 0);
+    if (e.scroll)
+        for (auto v : {e.scroll->x, e.scroll->y, e.scroll->w, e.scroll->h, e.scroll->dy}) put32(out, static_cast<std::uint32_t>(v));
+    put32(out, static_cast<std::uint32_t>(e.tiles.size()));
+    for (auto i : e.tiles) put32(out, i);
+    put32(out, e.raw_size);
+    const auto* data = reinterpret_cast<const std::byte*>(e.data.data());
+    out.insert(out.end(), data, data + e.data.size());
+    return out;
+}
+
+std::optional<link::down::Encoded> from_bytes(std::span<const std::byte> bytes, bool alpha, bool alone) {
+    Cursor c{bytes};
+    link::down::Encoded e;
+    e.alpha = alpha;
+    e.keyframe = alone;
+    e.tile = c.take(2);
+    const auto flags = c.take(2);
+    if (flags & ~1u) return std::nullopt;  // a flag this reader does not know changes what follows
+    if (flags & 1u) {
+        link::down::Move m;
+        for (auto* v : {&m.x, &m.y, &m.w, &m.h, &m.dy}) *v = static_cast<std::int32_t>(c.take(4));
+        e.scroll = m;
+    }
+    const auto count = c.take(4);
+    // Every index is four bytes that must be here: a count cannot ask for
+    // more memory than the frame itself is.
+    if (!c.ok || count > c.in.size() / 4) return std::nullopt;
+    e.tiles.resize(count);
+    for (auto& i : e.tiles) i = c.take(4);
+    e.raw_size = c.take(4);
+    if (!c.ok || !e.valid()) return std::nullopt;
+    e.data.assign(reinterpret_cast<const char*>(c.in.data()), c.in.size());
+    return e;
+}
+
 }  // namespace i4::remote

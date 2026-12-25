@@ -164,6 +164,8 @@ void Host::forget(srv::Client& c) {
         destroyed(*it->second);
         it = surfaces_.erase(it);
     }
+    for (const auto& [key, b] : buffers_)
+        if (key.first == &c) buffer_gone(key);
     std::erase_if(buffers_, [&](const auto& kv) { return kv.first.first == &c; });
     std::erase_if(params_, [&](const auto& kv) { return kv.first.first == &c; });
     std::erase_if(feedbacks_, [&](const auto& f) { return f.first == &c; });
@@ -440,7 +442,10 @@ void Host::bind_shm(srv::Client& client, std::uint32_t version, id_t id) {
                                   std::int32_t stride, wl_shm_format format) {
                 buffers_[{&client, b.id()}] = ShmBuffer{pool, offset, w, h, stride, format};
                 auto bl = std::make_shared<srv::RequestListener<wl_buffer>>();
-                bl->on<wl_buffer::requests::destroy>([this, &client, bid = b.id()] { buffers_.erase({&client, bid}); });
+                bl->on<wl_buffer::requests::destroy>([this, &client, bid = b.id()] {
+                    buffer_gone({&client, bid});
+                    buffers_.erase({&client, bid});
+                });
                 b.bind<1>(bl);
             });
         pl->on<wl_shm_pool::requests::resize>([](std::int32_t) {});  // the fd is the same; heads map its size
@@ -1009,6 +1014,7 @@ void Host::bind_dmabuf(srv::Client& client, std::uint32_t version, id_t id) {
             bl->on<wl_buffer::requests::destroy>([this, &client, bid = nb.id()] {
                 if (auto it = buffers_.find({&client, bid}); it != buffers_.end())
                     if (const auto* d = std::get_if<DmabufBuffer>(&it->second)) encoder_.forget(d->id);
+                buffer_gone({&client, bid});
                 buffers_.erase({&client, bid});
             });
             nb.bind<1>(bl);

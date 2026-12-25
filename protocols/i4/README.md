@@ -1,8 +1,9 @@
 # The i4 link protocol
 
 **Status: `i4_control_v1`, `i4_input_v1` and `i4_presenter_v1` are served
-(the presenter with the raw encoding only); the manager is specified, not
-yet served.** These files define the protocol `docs/DESIGN.md` describes.
+(the presenter with the raw, tiles and buffer encodings, no video yet); the
+manager is specified, not yet served.** These files define the protocol
+`docs/DESIGN.md` describes.
 i4d serves the three on its peers' socket (below), and `i4-conform
 --control`, `--input` and `--presenter` check them request by request
 against a real i4d. i4-head does not use them yet: it and i4d still speak
@@ -37,21 +38,30 @@ Not yet as the input XML says, each for want of something not built:
 - `repeat` takes effect with the device's keymap, not alone.
 - `warp` and `text_field` are never sent.
 
+A frame goes to an output in the first encoding it named that the frame can
+travel in: `buffer` (a wl_shm pool, or a GPU buffer in a layout the output
+named with `format`), `tiles`, `raw`; the application's damage since that
+output's last frame comes before it.
+
 Not yet as the presenter XML says:
 
-- Every frame is `raw`, whole, a copy. No `buffer`, `tiles` or video
-  encoding, no `damage` events; `format` is ignored.
-- While a presenter is attached, applications are offered no GPU buffer
-  layout and draw into shm (a dmabuf frame is not read back for it).
+- No video encoding is produced. An output that names one is sent the next
+  encoding it named.
+- A GPU buffer is read by nobody in i4d, so it reaches an output only in
+  place. Applications are offered GPU layouts only while every output
+  samples them; a GPU buffer made before an output that cannot sample it
+  joined is not shown there.
 - `mode` is recorded and changes nothing: the session's one output keeps
   the size i4d was started with, at scale 1.
+- A second `ready` changes nothing: what an output takes is fixed at the
+  first.
 - There is no frame clock: an application's frame callback fires on
   `shown`, as with a head today, and the times in it are not used.
 - Nodes are windows' main surfaces only: no popup, subsurface, layer or
   decoration nodes (title bars are not drawn). `source` and `settled` are
   never sent. A border's colours are i3's defaults.
 - `resume` is not honoured (`token` is sent, never accepted), and
-  `refresh` ignores `have`.
+  `refresh` ignores `have`: the next frame stands alone.
 - A frame's `serial` is the arrangement in force when it is sent.
 
 | File | Role | Globals |

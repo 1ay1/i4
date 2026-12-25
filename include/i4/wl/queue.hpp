@@ -46,7 +46,7 @@ struct RawEvent {
     std::uint32_t opcode = 0;
     std::span<const wire::word> body;
     std::span<const int> fds;
-    std::size_t* fds_consumed = nullptr;  // reserved; routing uses fd_count_for
+    std::size_t* fds_consumed = nullptr;  // reserved; routing uses the object's EventShape
 
     void took_fds(std::size_t n) const {
         if (fds_consumed) *fds_consumed = n;
@@ -56,6 +56,26 @@ struct RawEvent {
 // The erased handler an object registers. Generic code builds these; user code
 // never writes one by hand.
 using RawHandler = std::function<void(const RawEvent&)>;
+
+// ---------------------------------------------------------------------------
+// What the reader must know of an interface's events WITHOUT running a
+// handler: how many descriptors each carries, and which of them creates an
+// object. An object the server creates (wl_data_offer, i4_buffer_v1) may be
+// sent events in the same read as the event that created it, before any
+// handler has run to claim it: its descriptors are counted from here.
+// ---------------------------------------------------------------------------
+struct EventShape;
+struct Birth {
+    static constexpr std::size_t none = static_cast<std::size_t>(-1);
+    /// The word of the event's body that holds the new object's id.
+    std::size_t word = none;
+    /// The new object's own events.
+    EventShape (*shape)() = nullptr;
+};
+struct EventShape {
+    std::span<const std::size_t> fd_counts;  // by opcode
+    std::span<const Birth> births;           // by opcode
+};
 
 // ---------------------------------------------------------------------------
 // A queued event. The wire bytes are COPIED off the input buffer, because the

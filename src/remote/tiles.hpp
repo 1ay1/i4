@@ -87,4 +87,12 @@ struct Runs {
 [[nodiscard]] bool apply_rgba(std::vector<std::uint8_t>& rgba, std::int32_t width, std::int32_t height,
                               const link::down::Encoded& e, std::vector<std::array<int, 4>>& written);
 
+/// An update as i4_output_v1.frame carries it in the tiles encoding
+/// (protocols/i4/README.md, "Frame encodings"): everything but `alpha` and
+/// `keyframe`, which are the frame's own flags.
+[[nodiscard]] std::vector<std::byte> to_bytes(const link::down::Encoded& e);
+/// And back. nullopt: not those bytes (cut short, a tile size or a length
+/// out of range). What is returned is as safe to apply() as any update.
+[[nodiscard]] std::optional<link::down::Encoded> from_bytes(std::span<const std::byte> bytes, bool alpha, bool alone);
+
 }  // namespace i4::remote

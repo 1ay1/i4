@@ -278,9 +278,10 @@ void Host::handle(const fx::Drop& e) {
 }
 
 void Host::handle(const fx::Share& e) {
-    // A presenter's output takes a copy, as bytes (host_presenter.cpp).
+    // A presenter's output takes it in an encoding of its own choosing
+    // (host_presenter.cpp).
     for (auto& [output, o] : presenters_)
-        if (o.ready && std::ranges::find(e.to, o.head) != e.to.end()) send_frame_raw(output, o, e.window);
+        if (o.ready && std::ranges::find(e.to, o.head) != e.to.end()) send_frame(output, o, e.window);
 
     auto* s = surface(e.window);
     if (!s || !s->toplevel || !s->content) return;

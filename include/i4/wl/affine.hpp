@@ -73,7 +73,7 @@ public:
             auto l = listener_;
             proxy_.connection()->set_handler(
                 proxy_.id(), [l](const RawEvent& ev) { l->dispatch(ev); },
-                Listener<I>::fd_counts());
+                Listener<I>::shape());
         }
     }
 
