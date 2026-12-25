@@ -40,6 +40,8 @@ here, rebuild (every binding is regenerated), and record the commit below.
 The commits these were taken from:
 
     wlr-protocols          bf4fc79abc359eea5a0edec0ac6d4a2b2955f82a  2026-03-09
+    wlroots (virtual-keyboard-unstable-v1, from its protocol/)
+                           0855cdacb2eeeff35849e2e9c4db0aa996d78d10
     hyprland-protocols     cc9a8fd253bdc00f48a967ecf4828211ef08751f  2026-09-15
     plasma-wayland-protocols  c5ac4db818f4a575a6ccfe0065b73ecfaba6e93e  2026-09-24
 
