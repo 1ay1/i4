@@ -8,7 +8,8 @@
 //   conform_input.cpp  an input peer and an app: i4_input_v1, edge by edge
 //   conform_presenter.cpp  a presenter and an app: i4_presenter_v1, pixel by pixel
 //   conform_manager.cpp  window managers, an app and a typist: i4_manager_v1
-//   conform_app.hpp    the app of that one
+//   conform_wm.cpp     i4-wm itself, with an app and a typist
+//   conform_app.hpp    the app of those two
 //   conform_race.cpp   the same work asked of i4d and of a headless sway
 //   conform.cpp        runs them against a real i4d and judges the numbers
 //
@@ -20,6 +21,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -158,6 +160,13 @@ struct Peers {
 /// protocols/i4/i4-manager-v1.xml says. The session must have no other
 /// window and no head. 0: all as specified.
 [[nodiscard]] int manage(const std::string& display, const Peers& peers);
+
+/// Be an application on `display` and somebody typing at `peers`, while
+/// i4-wm manages. `start_wm` starts one, which runs until what it returns is
+/// let go. The session (800x600, files in `dir`) must have no other window
+/// and no head. 0: all as it should be.
+[[nodiscard]] int run_wm(const std::string& display, const Peers& peers, const std::string& dir,
+                         const std::function<std::shared_ptr<void>()>& start_wm);
 
 // -- the race ----------------------------------------------------------------------
 

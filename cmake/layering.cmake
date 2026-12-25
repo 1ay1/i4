@@ -6,6 +6,7 @@
 #   wl         Wayland wire + objects, both halves (from loom)
 #   transport  moving link messages between processes (POSIX)
 #   remote     frames as bytes for a head across a network (portable)
+#   manager    i3 as a window manager peer
 #   server     i4d                 } same rank: neither may include the other.
 #   head       i4-head             } They meet only through link.
 #   app        binaries
@@ -30,6 +31,7 @@ set(rank_link      2)
 set(rank_wl        2)
 set(rank_transport 3)
 set(rank_remote    3)
+set(rank_manager   3)
 set(rank_server    4)
 set(rank_head      4)
 set(rank_app       5)

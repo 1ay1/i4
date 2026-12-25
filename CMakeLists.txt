@@ -9,6 +9,7 @@ project(i4 VERSION 0.1.0 LANGUAGES CXX)
 #   base     vocabulary: ids, typed coordinate spaces, match, contracts
 #   wm       the i3 brain: tree, commands, arrangement. Pure, portable.
 #   link     server <-> head protocol                       (milestone 3)
+#   manager  i3 as a window manager peer: i4_manager_v1
 #   server   i4d: Wayland protocol + policy, on jaal        (milestone 2)
 #   head     i4-head: output, input, rendering, on mayag    (milestone 2)
 #   app      the binaries
@@ -56,6 +57,11 @@ add_library(i4::wm ALIAS i4_wm)
 add_library(i4_link STATIC src/link/predict.cpp)
 target_link_libraries(i4_link PUBLIC i4::wm PRIVATE i4_warnings)
 add_library(i4::link ALIAS i4_link)
+
+# -- manager: i3 as a peer. The brain is pure, so a head on any platform can
+# hold it; the wire half (i4_manager) is with the session's tools below.
+add_library(i4_brain STATIC src/manager/brain.cpp)
+target_link_libraries(i4_brain PUBLIC i4::link PRIVATE i4_warnings)
 
 # -- third party ------------------------------------------------------------------
 # mayag brings jaal (the runtime). SYSTEM: i4's warning flags are for i4's
@@ -127,7 +133,7 @@ if(I4_WITH_SESSION)
     # i4-conform: a real i4d, a simulated link, a head with no screen.
     add_executable(i4-conform src/app/conform.cpp src/app/conform_echo.cpp src/app/conform_net.cpp
                    src/app/conform_head.cpp src/app/conform_control.cpp src/app/conform_input.cpp
-                   src/app/conform_presenter.cpp src/app/conform_manager.cpp src/app/conform_race.cpp)
+                   src/app/conform_presenter.cpp src/app/conform_manager.cpp src/app/conform_wm.cpp src/app/conform_race.cpp)
     target_link_libraries(i4-conform PRIVATE i4_transport i4_remote i4::wl_client i4_warnings)
     add_dependencies(i4-conform i4d i4-watch)
 
@@ -135,6 +141,14 @@ if(I4_WITH_SESSION)
     # peers' socket as a Wayland client): it builds where a session does.
     add_executable(i4-watch src/app/watch.cpp)
     target_link_libraries(i4-watch PRIVATE i4_transport i4::wl_client i4_warnings)
+
+    # -- manager: i3 as a peer, alone (i4-wm) or inside a head --------------------
+    add_library(i4_manager STATIC src/manager/i3.cpp)
+    target_link_libraries(i4_manager PUBLIC i4_brain i4::wl_client PRIVATE i4_warnings)
+
+    add_executable(i4-wm src/app/wm.cpp)
+    target_link_libraries(i4-wm PRIVATE i4_manager i4_transport i4_warnings)
+    add_dependencies(i4-conform i4-wm)
 endif()
 
 # -- head + preview ---------------------------------------------------------------

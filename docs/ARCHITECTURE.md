@@ -32,9 +32,10 @@ Bottom to top. A layer may only include layers below it.
 | `link`      | wire codec, protocol, replica + prediction    | yes      | done    |
 | `wl`        | Wayland, both halves, no libwayland (loom)    | POSIX    | done    |
 | `transport` | link messages + fds between processes         | POSIX    | done    |
+| `manager`   | the i3 brain as an `i4_manager_v1` peer       | POSIX    | working |
 | `server`    | i4d: Session (program) + Host (shell)         | Linux    | working |
 | `head`      | keys, motion, view, on mayag                  | per-OS   | started |
-| `app`       | `i4d`, `i4-watch`, `i4-preview`               | —        | working |
+| `app`       | `i4d`, `i4-wm`, `i4-watch`, `i4-preview`      | —        | working |
 
 `server` and `head` share a rank, so neither can include the other. They
 meet only through `link`.
@@ -289,6 +290,7 @@ I4_FUZZ_SEEDS=500 ./build/release/tests/test_replica
 WAYLAND_DISPLAY=wayland-i4 alacritty &
 ./build/debug/i4-watch                                     # print the tree live
 ./build/debug/i4-watch --run "split v; exec kitty"         # i4-msg: i4_control_v1 on i4-peers.wayland-i4
+./build/debug/i4-wm                                        # the window manager, when no i4-head is there to be it
 ```
 
 Requirements: GCC 16 or Clang 23 (C++26 structured-binding packs), and

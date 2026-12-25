@@ -7,6 +7,7 @@
 //   i4-conform --input [--across] [--i4d PATH] [--keep]
 //   i4-conform --presenter [--across] [--i4d PATH] [--keep]
 //   i4-conform --manager [--across] [--i4d PATH] [--keep]
+//   i4-conform --wm [--across] [--i4d PATH] [--keep]
 //   i4-conform --race [--keys N] [--windows N] [--i4d PATH] [--keep]
 //
 // --across: the peer is not on this machine. It connects to i4d's
@@ -32,7 +33,8 @@
 // --input does the same for i4_input_v1, with an application beside the
 // peer to say what it was told (conform_input.cpp); --presenter for
 // i4_presenter_v1, with an application of known pixels (conform_presenter.cpp);
-// --manager for i4_manager_v1 (conform_manager.cpp).
+// --manager for i4_manager_v1 (conform_manager.cpp). --wm runs the i4-wm
+// beside i4d and checks that it does manage (conform_wm.cpp).
 //
 // --race asks the same work of i4d and of a headless sway, in turns, and
 // fails where sway's median is the lower (conform_race.cpp).
@@ -374,7 +376,7 @@ std::unique_ptr<wl::Connection> i4::conform::dial(const Peers& peers) {
 }
 
 int main(int argc, char** argv) {
-    bool want_latency = false, want_control = false, want_input = false, want_presenter = false, want_manager = false, want_race = false, across = false,
+    bool want_latency = false, want_control = false, want_input = false, want_presenter = false, want_manager = false, want_wm = false, want_race = false, across = false,
          check = false, keep = false;
     int keys = 200, enc_w = 0, enc_h = 0, windows = 8;
     long draw_us = 0;
@@ -386,6 +388,7 @@ int main(int argc, char** argv) {
         else if (a == "--input") want_input = true;
         else if (a == "--presenter") want_presenter = true;
         else if (a == "--manager") want_manager = true;
+        else if (a == "--wm") want_wm = true;
         else if (a == "--race") want_race = true;
         else if (a == "--across") across = true;
         else if (a == "--check") check = true;
@@ -398,12 +401,13 @@ int main(int argc, char** argv) {
         else if (a == "--encode" && i + 1 < argc) std::sscanf(argv[++i], "%dx%d", &enc_w, &enc_h);
     }
     if (enc_w > 0 && enc_h > 0) return encode_cost(enc_w, enc_h, std::min(keys, 500));
-    if (!want_latency && !want_control && !want_input && !want_presenter && !want_manager && !want_race) {
+    if (!want_latency && !want_control && !want_input && !want_presenter && !want_manager && !want_wm && !want_race) {
         std::fprintf(stderr, "usage: i4-conform --latency [--keys N] [--net local,remote,lan,wifi,mobile] [--draw-us N] [--check] "
                              "[--i4d PATH] [--keep]\n       i4-conform --encode WxH [--keys N]\n"
                              "       i4-conform --control [--i4d PATH] [--keep]\n       i4-conform --input [--across] [--i4d PATH] [--keep]\n"
                              "       i4-conform --presenter [--across] [--i4d PATH] [--keep]\n"
                              "       i4-conform --manager [--across] [--i4d PATH] [--keep]\n"
+                             "       i4-conform --wm [--across] [--i4d PATH] [--keep]\n"
                              "       i4-conform --race [--keys N] [--windows N] [--i4d PATH] [--keep]\n");
         return 2;
     }
@@ -441,6 +445,30 @@ int main(int argc, char** argv) {
         if (!daemon) return 2;
         const int r = manage(kDisplay, daemon->peers(across));
         if (r != 0) print_file(daemon->dir + "/i4d.log");
+        if (keep) std::printf("logs kept in %s\n", daemon->dir.c_str());
+        if (r != 0) return r;
+    }
+    if (want_wm) {
+        const auto daemon = start(i4d, keep);
+        if (!daemon) return 2;
+        const auto peers = daemon->peers(across);
+        const auto program = (std::filesystem::path(i4d).parent_path() / "i4-wm").string();
+        const int r = run_wm(kDisplay, peers, daemon->dir, [&]() -> std::shared_ptr<void> {
+            auto child = std::make_shared<Child>();
+            child->pid = ::fork();
+            if (child->pid == 0) {
+                child_setup(daemon->dir + "/i4-wm.log");
+                ::execl(program.c_str(), "i4-wm", "--peers", peers.address.c_str(), "--key", daemon->key_path.c_str(),
+                        static_cast<char*>(nullptr));
+                std::perror(program.c_str());
+                std::_Exit(127);
+            }
+            return child;
+        });
+        if (r != 0) {
+            print_file(daemon->dir + "/i4d.log");
+            print_file(daemon->dir + "/i4-wm.log");
+        }
         if (keep) std::printf("logs kept in %s\n", daemon->dir.c_str());
         if (r != 0) return r;
     }

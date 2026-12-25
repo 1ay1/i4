@@ -6,7 +6,8 @@ yet); i4-head does not use them yet.** The four roles are specified in
 what is served short of the XML), validated by
 `wayland-scanner`, compiled as libwayland's own generated C (a ctest), and
 compiled into C++ types by the build. i4d serves all four on a second
-socket; i4-head uses none of them yet, and for it i4d still speaks the older link.
+socket, and `i4-wm` is a window manager over it; i4-head uses none
+of them yet, and for it i4d still speaks the older link.
 `ARCHITECTURE.md`
 describes what runs; this describes where the server is going, and why.
 
@@ -591,6 +592,14 @@ Each step leaves ctest green and i4-head working.
 5. Move the manager into i4-head, and i4-head onto the four roles; drop the
    old link and its fingerprint; ship i4-wm; delete `link/predict`; add the
    layering rule (`server` may not include `wm`). Commit stamps land here.
+   Begun: i4-wm runs (`src/manager/`; `i4-conform --wm`). It keeps its tree
+   on the session and goes on from it when restarted. What it decides is
+   `brain.cpp`, pure and portable, so that i4-head can hold the same one in
+   its model (`tests/test_brain.cpp`); `i3.cpp` is only its wire. It draws
+   no title bars, so tabs cannot be told apart yet (decorations, step 7).
+   Next: i4-head on this machine, beside the old link. Across a network it
+   needs video and the datagram lane first (step 3), so the old link goes
+   only after those.
 6. The server's frame clock, pacing and rate control; the control tail;
    adaptive parity.
 7. Nodes: subsurfaces, popups, layer-shell, decorations.

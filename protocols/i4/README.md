@@ -19,10 +19,17 @@ is `other`, and is taken over with `claim(replace)`. A chord given at an
 i4-head takes the session back. When a managing peer leaves, the one inside
 goes on if there is an i4-head, and otherwise nobody manages.
 
+`i4-wm` is the same i3 as a peer (`src/manager/`): it claims a session nobody
+manages, here or across a network, and with `--replace` takes one somebody
+does. It keeps its tree in the session's properties `i3.0`, `i3.1`, ..., so the
+next one to manage goes on from it; one built from another `wm::State`
+ignores them and arranges the windows afresh. `i4-conform --wm` is its test.
+
 Not yet as the control XML says: `spawn` ignores `output`; and the app list
 is scanned once, at start.
 
-The words of the one inside i4d are i3-msg's, in and out as UTF-8 text:
+The words of both, the one inside i4d and i4-wm, are i3-msg's, in and out as
+UTF-8 text:
 
 | `name` | `body` | `told` carries |
 |--------|--------|----------------|
