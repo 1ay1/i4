@@ -120,10 +120,12 @@ if(I4_WITH_SESSION)
                    src/app/conform_presenter.cpp)
     target_link_libraries(i4-conform PRIVATE i4_transport i4_remote i4::wl_client i4_warnings)
     add_dependencies(i4-conform i4d i4-watch)
-endif()
 
-add_executable(i4-watch src/app/watch.cpp)
-target_link_libraries(i4-watch PRIVATE i4_transport i4::wl_client i4_warnings)
+    # i4-watch talks to a session on this machine (its link socket, and its
+    # peers' socket as a Wayland client): it builds where a session does.
+    add_executable(i4-watch src/app/watch.cpp)
+    target_link_libraries(i4-watch PRIVATE i4_transport i4::wl_client i4_warnings)
+endif()
 
 # -- head + preview ---------------------------------------------------------------
 option(I4_WITH_HEAD "Build the mayag head and i4-preview" ON)
