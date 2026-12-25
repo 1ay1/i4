@@ -39,8 +39,8 @@
         resume is the token of an output this presenter made on an earlier
         connection, or empty. Within the grace period after a connection
         drops (a phone changing networks) the same output comes back: same
-        id, same windows, same manager, and frames continue from what the
-        presenter says it still has (refresh).
+        id, same windows, and frames continue from what the presenter says
+        it still has (refresh).
       </description>
       <arg name="output" type="new_id" interface="i4_output_v1"/>
       <arg name="name" type="string" summary="for people: 'laptop', 'Pixel 9'"/>
@@ -278,9 +278,10 @@
         Everything since the last scene is one arrangement; show it whole.
         serial numbers the arrangements of this output and rises by one.
 
-        A presenter whose own connection holds this output's manager has
+        A presenter whose own connection is the session's manager has
         already drawn what it decided. Events caused by that manager's
         commits are not sent to it: nothing comes back to overrule it.
+        When another takes over, its commits are.
       </description>
       <arg name="serial" type="uint"/>
     </event>

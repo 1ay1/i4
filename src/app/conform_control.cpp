@@ -140,17 +140,16 @@ int control(const std::string& display, const std::string& watch) {
     control.send<C::requests::spawn>(41u, apps.empty() ? std::string_view{"true"} : std::string_view{apps[0].command}, 0u);
     control.send<C::requests::spawn>(42u, "  ", 0u);
     // tell: to the window manager, in its words (i3-msg's), answered in
-    // the order asked. An output nobody manages has nobody to tell.
+    // the order asked.
     const auto bytes = [](std::string_view s) { return std::as_bytes(std::span{s}); };
-    control.send<C::requests::tell>(43u, 7u, "command", bytes("workspace 3"));
-    control.send<C::requests::tell>(44u, 0u, "command", bytes("workspace 3"));
-    control.send<C::requests::tell>(45u, 0u, "get_tree", bytes(""));
-    control.send<C::requests::tell>(46u, 0u, "command", bytes("workspace 3; frobnicate"));
-    expect(until(*conn, [&] { return !spawned.empty() && !failed.empty() && !untold.empty() && told.size() >= 3; }),
+    control.send<C::requests::tell>(44u, "command", bytes("workspace 3"));
+    control.send<C::requests::tell>(45u, "get_tree", bytes(""));
+    control.send<C::requests::tell>(46u, "command", bytes("workspace 3; frobnicate"));
+    expect(until(*conn, [&] { return !spawned.empty() && !failed.empty() && told.size() >= 3; }),
            "spawn and tell are each answered");
     expect(spawned.size() == 1 && spawned[0].first == 41 && spawned[0].second > 0, "spawned carries the serial and a pid");
     expect(failed.size() == 1 && failed[0].first == 42 && !failed[0].second.empty(), "an empty command is failed, with a reason");
-    expect(untold.size() == 1 && untold[0] == 43, "tell for an output with no manager is untold");
+    expect(untold.empty(), "the session has a manager, so nothing is untold");
     expect(told.size() == 3 && told[0] == std::pair{44u, std::string{}}, "a command the manager ran is told, with nothing wrong");
     expect(told.size() == 3 && told[1].first == 45 && told[1].second.find("[3]") != std::string::npos,
            "get_tree shows what the command did");

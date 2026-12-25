@@ -7,18 +7,20 @@
 
     Served on the link socket only. An application never sees it.
 
-    A manager holds OUTPUTS, and through them windows. Several managers may
-    be attached at once, each holding different outputs: every head manages
-    the screens it brought, at no round trip.
+    A session has ONE manager, for every output and every window, whichever
+    heads they are on. Other peers may bind this interface too: they hear
+    all that the manager hears and arrange nothing, until one of them takes
+    over (claim).
 
     State moves in batches, both ways. The server sends events and ends them
     with update; the manager sends requests and ends them with commit.
     Nothing a manager asks for takes effect before its commit, and a commit
     takes effect whole.
 
-    A request naming an object that is gone, or one the manager no longer
-    holds, is ignored. It is never a protocol error: the manager could not
-    have known.
+    A request naming an object that is gone is ignored, and so is every
+    request but claim, stop and the destructors from a peer that is not the
+    manager. Neither is ever a protocol error: the peer could not have
+    known.
 
     No message is larger than 4096 bytes, and no array argument larger than
     2048.
@@ -26,10 +28,19 @@
 
   <interface name="i4_manager_v1" version="1">
     <description summary="the manager role">
-      Binding this global makes the peer a manager. It is sent every output
-      (output), every window (window), every session property (property),
-      what has the keyboard (keyboard), and then update.
+      Binding this global makes the peer one that could manage. It is sent
+      who does (holder), every output (output), every window (window),
+      every session property (property), what has the keyboard (keyboard),
+      and then update; and from then on every change. To be the manager it
+      sends claim.
     </description>
+
+    <enum name="holder">
+      <description summary="who manages the session"/>
+      <entry name="none" value="0" summary="nobody"/>
+      <entry name="you" value="1"/>
+      <entry name="other" value="2" summary="another peer"/>
+    </enum>
 
     <enum name="error">
       <entry name="binding_in_use" value="0" summary="bind_* reused an id still bound"/>
@@ -60,12 +71,30 @@
 
     <enum name="keyboard">
       <description summary="what has the session's keyboard"/>
-      <entry name="yours" value="0" summary="the window this manager focused"/>
+      <entry name="window" value="0" summary="the window the manager focused"/>
       <entry name="none" value="1" summary="nothing"/>
-      <entry name="other" value="2" summary="another manager's window"/>
-      <entry name="layer" value="3" summary="a layer surface that asked for it; the next focus takes it back"/>
-      <entry name="layer_exclusive" value="4" summary="a layer surface that keeps it: a launcher, a lock screen"/>
+      <entry name="layer" value="2" summary="a layer surface that asked for it; the next focus takes it back"/>
+      <entry name="layer_exclusive" value="3" summary="a layer surface that keeps it: a launcher, a lock screen"/>
     </enum>
+
+    <request name="claim">
+      <description summary="manage the session">
+        Takes effect at once; holder answers. Given if nobody manages the
+        session. If somebody does, given only with replace, and the former
+        manager is told holder(other): this is "wm --replace".
+
+        The arrangement stays as it is, on every screen, until the new
+        manager's first commit; what that commit does not mention stays as
+        the former manager left it. The former manager's pending requests,
+        bindings, expectations, decorations and pointer operations are
+        gone, and input held for it is let go. Commit serials start afresh.
+
+        A session's properties are how the layout itself is handed over
+        (set_property): a peer that has bound this interface already has
+        them when it claims.
+      </description>
+      <arg name="replace" type="uint" summary="1: take it from whoever manages"/>
+    </request>
 
     <request name="stop">
       <description summary="send nothing more">
@@ -78,9 +107,12 @@
 
     <request name="destroy" type="destructor">
       <description summary="stop managing">
-        After finished. Every output this manager holds becomes unheld,
-        and its windows with it. They keep running, unshown, until a
-        manager takes them. Every object made through this one is gone.
+        After finished. Every object made through this one is gone.
+
+        If this was the manager, the session has none (the others are told
+        holder(none)), as when its connection drops. The windows it
+        arranged stay where they are and go on running; the keyboard stays
+        where it was; a new window runs unshown until somebody claims.
       </description>
     </request>
 
@@ -103,28 +135,30 @@
 
     <request name="expect">
       <description summary="the size the next new window will probably get">
-        Pending until commit. When a window appears and is given to this
-        manager, the server configures it with this size at once, before
-        the manager has heard of it. The manager's next commit usually
-        places the window at exactly this size, and the application has
-        drawn only once.
+        Pending until commit. When a window appears, the server configures
+        it with this size at once, before the manager has heard of it. The
+        manager's next commit usually places the window at exactly this
+        size, and the application has drawn only once.
+
+        output null: any new window. With an output: one started for that
+        output (i4_window_v1.origin), before the size given for any.
 
         Without this, a manager across a network costs every new window a
         round trip before it learns its size. The server stores a
         rectangle; it still decides nothing.
 
-        width or height 0 clears it: new windows pick their own size.
+        width or height 0 clears it. With no size that applies, a new
+        window picks its own.
       </description>
-      <arg name="output" type="object" interface="i4_manager_output_v1"/>
+      <arg name="output" type="object" interface="i4_manager_output_v1" allow-null="true"/>
       <arg name="width" type="int"/>
       <arg name="height" type="int"/>
     </request>
 
     <request name="focus">
       <description summary="give a window the keyboard">
-        Pending until commit. The session has one keyboard focus. The last
-        commit to set it wins; keyboard tells every manager how that came
-        out. Null: nothing has the keyboard.
+        Pending until commit. The session has one keyboard focus, whichever
+        head is typed on. Null: nothing has the keyboard.
 
         A layer surface that keeps the keyboard (keyboard:
         layer_exclusive) has it over the focus, not instead of it. The
@@ -136,15 +170,17 @@
 
     <request name="bind_key">
       <description summary="take a key chord, by key">
-        Pending until commit. Input from a device of an output this manager
-        holds that matches is consumed (no application sees it) and comes
-        back as binding, for the press and for the release.
+        Pending until commit. Input that matches, from any device of the
+        session, is consumed (no application sees it) and comes back as
+        binding, for the press and for the release.
 
         key is an evdev code. A window manager's mode (i3's "mode resize")
         is a different set of bindings in its next commit.
 
-        A manager whose own connection is the input peer of the output
-        sees its keys before the server does and need not bind anything.
+        A manager in a head sees that head's own keys before the server
+        does, and answers them without a binding. It still binds, for the
+        keys typed on other heads; what it sends on from its own devices
+        (i4_input_v1 on this same connection) is matched against nothing.
       </description>
       <arg name="id" type="uint" summary="the manager's name for this binding"/>
       <arg name="mods" type="uint" enum="mods"/>
@@ -240,10 +276,13 @@
     <request name="set_property">
       <description summary="store bytes on the session">
         Takes effect at once. The server stores the value and never reads
-        it. Every manager is sent property. An empty value removes the key.
+        it. Every other peer that bound this interface is sent property. An
+        empty value removes the key.
 
-        This is where a manager keeps what it must find again after a
-        crash, a replacement, or a move to another head.
+        This is where a manager keeps what must be found again after a
+        crash, a replacement, or a move to another head: its successor
+        reads it here. Written with every change that matters, it is
+        never out of date when somebody claims.
       </description>
       <arg name="key" type="string"/>
       <arg name="value" type="array"/>
@@ -257,6 +296,15 @@
       <arg name="serial" type="uint"/>
       <arg name="body" type="array"/>
     </request>
+
+    <event name="holder">
+      <description summary="who manages the session now">
+        Sent on binding, and whenever it changes. Not followed by update.
+        A peer that hears none may claim: a standalone manager waiting
+        beside a head takes over so when that head leaves.
+      </description>
+      <arg name="holder" type="uint" enum="holder"/>
+    </event>
 
     <event name="output">
       <description summary="an output exists">
@@ -329,9 +377,8 @@
 
     <event name="message">
       <description summary="a control peer says something">
-        From i4_control_v1.tell, for the manager of the output it named. The
-        vocabulary is the manager's own ("split v", "workspace 3"). Answer
-        with reply.
+        From i4_control_v1.tell; sent to the manager alone. The vocabulary
+        is the manager's own ("split v", "workspace 3"). Answer with reply.
       </description>
       <arg name="serial" type="uint"/>
       <arg name="name" type="string"/>
@@ -348,12 +395,15 @@
 
     <event name="keyboard">
       <description summary="what has the keyboard now">
-        Sent on binding, and whenever it changes for this manager: another
-        manager focused a window of its own, a launcher opened or closed,
-        the screen locked. For drawing the right border, and nothing a
-        manager must act on.
+        Sent on binding, and whenever it changes by another's doing: a
+        launcher opened or closed, the screen locked. For drawing the right
+        border, and nothing a manager must act on.
+
+        window is the session id of the focused window, 0 if none: what a
+        peer that takes over finds focused.
       </description>
-      <arg name="holder" type="uint" enum="keyboard"/>
+      <arg name="who" type="uint" enum="keyboard"/>
+      <arg name="window" type="uint"/>
     </event>
 
     <event name="finished">
@@ -365,36 +415,14 @@
 
   <interface name="i4_manager_output_v1" version="1">
     <description summary="an output, as a manager sees it">
-      A screen some presenter made. A manager arranges windows only on
-      outputs it holds.
+      A screen some presenter made: a monitor of the head the manager is
+      in, or a phone across the world. The manager arranges windows on all
+      of them, and moves a window from one to another by placing it there.
     </description>
-
-    <enum name="holder">
-      <entry name="none" value="0" summary="no manager holds it"/>
-      <entry name="you" value="1"/>
-      <entry name="other" value="2" summary="another manager holds it"/>
-    </enum>
 
     <request name="destroy" type="destructor">
       <description summary="forget this object">
-        Releases the output if held.
-      </description>
-    </request>
-
-    <request name="claim">
-      <description summary="manage this output">
-        Takes effect at once; holder answers. An unheld output is always
-        given. A held one is given only with replace, and its former
-        manager is told holder(other): this is "wm --replace".
-
-        Windows on the output stay on it and change holder with it.
-      </description>
-      <arg name="replace" type="uint" summary="1: take it from its holder"/>
-    </request>
-
-    <request name="release">
-      <description summary="stop managing this output">
-        Its windows stay where they are, unheld.
+        The output itself is untouched.
       </description>
     </request>
 
@@ -432,19 +460,17 @@
     <event name="local">
       <description summary="this connection made it">
         Sent once, with the first facts, when the presenter that made the
-        output is this same connection. A head claims its own outputs; a
-        standalone manager claims the ones nobody holds.
+        output is this same connection. A manager in a head has drawn what
+        it decided there already; the scene of every other output reaches
+        its presenter from the server.
       </description>
-    </event>
-
-    <event name="holder">
-      <arg name="holder" type="uint" enum="holder"/>
     </event>
 
     <event name="removed">
       <description summary="the output is gone">
-        Its presenter left and the grace period passed. Its windows are
-        unheld and unshown. The object is inert; destroy it.
+        Its presenter left and the grace period passed. Its windows go on
+        running, unshown, until the manager places them on another. The
+        object is inert; destroy it.
       </description>
     </event>
   </interface>
@@ -452,11 +478,6 @@
   <interface name="i4_window_v1" version="1">
     <description summary="a window">
       What a manager decides about: a toplevel of some application.
-
-      Every manager sees every window. Only its holder arranges it. A new
-      window is given to the manager whose control peer started it
-      (i4_control_v1.spawn); failing that, to the manager whose window has
-      the keyboard; failing that, to nobody.
 
       A manager hears of a window when it first commits, before it has
       drawn anything. It is hidden, and warm, until its manager shows it.
@@ -475,12 +496,6 @@
       (bars) and below the overlay layer; every other window is between
       the bottom layer and the top.
     </description>
-
-    <enum name="holder">
-      <entry name="none" value="0"/>
-      <entry name="you" value="1"/>
-      <entry name="other" value="2"/>
-    </enum>
 
     <enum name="ask">
       <description summary="what a window asks its manager for"/>
@@ -538,27 +553,11 @@
       </description>
     </request>
 
-    <request name="take">
-      <description summary="hold this window">
-        Takes effect at once; holder answers. It always succeeds: every
-        manager of a session acts for the same person. The window leaves
-        its former holder's output and is unshown until placed.
-      </description>
-    </request>
-
-    <request name="give">
-      <description summary="hand this window to another output's manager">
-        Takes effect at once. The window becomes that output's holder's,
-        unshown until it places it. To an unheld output: the window is
-        unheld.
-      </description>
-      <arg name="output" type="object" interface="i4_manager_output_v1"/>
-    </request>
-
     <request name="place">
       <description summary="where it is, and how big">
         Pending until commit. In the output's logical pixels. The
         rectangle is the window's content, without border or decoration.
+        A window is on one output: placed on another, it leaves the first.
         The application is asked for this size. width and height 0: it
         chooses, and the rectangle is whatever it draws.
 
@@ -661,11 +660,21 @@
       <arg name="id" type="uint"/>
     </event>
 
-    <event name="holder">
-      <description summary="who arranges it, and where it is">
-        output is the session id of the output it is placed on, 0 if none.
+    <event name="origin">
+      <description summary="the output it was started for">
+        Sent once, with the first facts, when a control peer started the
+        program for an output (i4_control_v1.spawn): its session id. Where
+        the window goes is still the manager's to say.
       </description>
-      <arg name="holder" type="uint" enum="holder"/>
+      <arg name="output" type="uint"/>
+    </event>
+
+    <event name="placed">
+      <description summary="where it is">
+        output is the session id of the output it is placed on, 0 if none.
+        Sent on binding, so a peer that takes over finds what is there; and
+        to those not managing, whenever it changes.
+      </description>
       <arg name="output" type="uint"/>
     </event>
 

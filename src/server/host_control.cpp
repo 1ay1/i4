@@ -66,10 +66,7 @@ void Host::bind_control(srv::Client& client, std::uint32_t version, id_t id) {
         emit(std::move(answer));
     });
     l->on<C::requests::tell>(
-        [this, &client, id](std::uint32_t serial, std::uint32_t output, std::string_view name, std::span<const std::byte> body) {
-            // Outputs have no session ids yet: only "whoever has the
-            // keyboard" names a manager, and that is the session's own.
-            if (output != 0) return Control{&client, id}.send<C::events::untold>(serial);
+        [this, &client, id](std::uint32_t serial, std::string_view name, std::span<const std::byte> body) {
             const auto ticket = ++next_tell_;
             tells_[ticket] = {Key{&client, id}, serial};
             emit(ev::Tell{ticket, std::string(name), std::string(reinterpret_cast<const char*>(body.data()), body.size())});

@@ -3,12 +3,12 @@
   <description summary="starting programs and talking to the window manager">
     What a script, a launcher or a status bar needs of a session: start a
     program where the session runs, list what can be started, and say
-    something to a window manager. This is i3-msg's place.
+    something to the window manager. This is i3-msg's place.
 
     Served on the link socket only. An application never sees it.
 
-    The server relays what is said to a manager and does not read it:
-    "split v" and "workspace 3" are a manager's words, not the server's.
+    The server relays what is said to the manager and does not read it:
+    "split v" and "workspace 3" are the manager's words, not the server's.
 
     No array argument is larger than 2048 bytes.
   </description>
@@ -27,7 +27,8 @@
         its environment. Answered by spawned or failed.
 
         output is the session id of the output the program is wanted on,
-        or 0: the windows it opens are given to that output's manager.
+        or 0. The manager hears it with each window the program opens
+        (i4_window_v1.origin) and decides.
       </description>
       <arg name="serial" type="uint"/>
       <arg name="command" type="string"/>
@@ -35,13 +36,11 @@
     </request>
 
     <request name="tell">
-      <description summary="say something to a window manager">
-        Delivered as i4_manager_v1.message to the manager holding output
-        (a session id; 0: the manager whose window has the keyboard).
-        Answered by told, or by untold when there is no such manager.
+      <description summary="say something to the window manager">
+        Delivered as i4_manager_v1.message to the session's manager.
+        Answered by told, or by untold when the session has none.
       </description>
       <arg name="serial" type="uint"/>
-      <arg name="output" type="uint"/>
       <arg name="name" type="string"/>
       <arg name="body" type="array"/>
     </request>

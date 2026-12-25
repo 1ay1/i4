@@ -29,8 +29,9 @@
     <request name="get_device">
       <description summary="the input devices at one output">
         Positions from the device are in that output's logical pixels, and
-        its keys are matched against the bindings of that output's manager
-        before any application sees them. output is the session id
+        its keys are matched against the manager's bindings before any
+        application sees them (unless this connection is the manager's:
+        i4_manager_v1.bind_key). output is the session id
         (i4_output_v1.id); it need not be this connection's own.
       </description>
       <arg name="device" type="new_id" interface="i4_input_device_v1"/>
@@ -129,8 +130,9 @@
         pressed in the frame a manager moved the focus goes to the newly
         focused window, even when the key overtakes the commit on the way.
 
-        A head that holds its output's manager names its own commits. Any
-        other names the last i4_output_v1.scene it showed.
+        A head that is the session's manager names its own commits. Any
+        other names the last i4_output_v1.scene it showed. A commit of a
+        connection that no longer manages is waited for by nothing.
       </description>
       <arg name="kind" type="uint" enum="stamp"/>
       <arg name="value" type="uint"/>

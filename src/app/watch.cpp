@@ -215,8 +215,8 @@ int run(const std::string& peers, std::string_view commands) {
         (serial == 1 ? wrong : tree) = std::string(reinterpret_cast<const char*>(body.data()), body.size());
     });
     control.on<C::events::untold>([&](std::uint32_t) { untold = true; });
-    control.send<C::requests::tell>(1u, 0u, "command", std::as_bytes(std::span{commands}));
-    control.send<C::requests::tell>(2u, 0u, "get_tree", std::span<const std::byte>{});
+    control.send<C::requests::tell>(1u, "command", std::as_bytes(std::span{commands}));
+    control.send<C::requests::tell>(2u, "get_tree", std::span<const std::byte>{});
     conn->flush();
     const auto by = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (!(wrong && tree) && !untold) {
