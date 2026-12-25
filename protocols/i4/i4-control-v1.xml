@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="i4_control_v1">
+  <description summary="starting programs and talking to the window manager">
+    What a script, a launcher or a status bar needs of a session: start a
+    program where the session runs, list what can be started, and say
+    something to a window manager. This is i3-msg's place.
+
+    Served on the link socket only. An application never sees it.
+
+    The server relays what is said to a manager and does not read it:
+    "split v" and "workspace 3" are a manager's words, not the server's.
+
+    No array argument is larger than 2048 bytes.
+  </description>
+
+  <interface name="i4_control_v1" version="1">
+    <description summary="the control role">
+      Every request that is answered carries a serial of the peer's
+      choosing; the answer carries it back.
+    </description>
+
+    <request name="destroy" type="destructor"/>
+
+    <request name="spawn">
+      <description summary="start a program on the session's machine">
+        command is run by the shell, with the session's Wayland display in
+        its environment. Answered by spawned or failed.
+
+        output is the session id of the output the program is wanted on,
+        or 0: the windows it opens are given to that output's manager.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="command" type="string"/>
+      <arg name="output" type="uint"/>
+    </request>
+
+    <request name="tell">
+      <description summary="say something to a window manager">
+        Delivered as i4_manager_v1.message to the manager holding output
+        (a session id; 0: the manager whose window has the keyboard).
+        Answered by told, or by untold when there is no such manager.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="output" type="uint"/>
+      <arg name="name" type="string"/>
+      <arg name="body" type="array"/>
+    </request>
+
+    <request name="watch_apps">
+      <description summary="list what can be started">
+        Every launchable application on the session's machine follows as
+        app, then apps_done; and again, whole, whenever the list changes.
+        A launcher on a laptop attached to a desktop's session lists the
+        desktop's applications: they run where the session runs.
+      </description>
+    </request>
+
+    <event name="spawned">
+      <arg name="serial" type="uint"/>
+      <arg name="pid" type="int"/>
+    </event>
+
+    <event name="failed">
+      <arg name="serial" type="uint"/>
+      <arg name="reason" type="string"/>
+    </event>
+
+    <event name="told">
+      <description summary="the manager's answer"/>
+      <arg name="serial" type="uint"/>
+      <arg name="body" type="array"/>
+    </event>
+
+    <event name="untold">
+      <description summary="no manager to tell"/>
+      <arg name="serial" type="uint"/>
+    </event>
+
+    <event name="app">
+      <description summary="a launchable application">
+        From its desktop file. command is ready for spawn (field codes
+        removed).
+
+        No app event is longer than 4096 bytes: an application that would
+        not fit is sent with an empty comment, or left out.
+      </description>
+      <arg name="id" type="string" summary="org.mozilla.firefox"/>
+      <arg name="name" type="string" summary="Firefox"/>
+      <arg name="comment" type="string"/>
+      <arg name="command" type="string"/>
+      <arg name="terminal" type="uint" summary="1: it runs inside a terminal"/>
+    </event>
+
+    <event name="apps_done">
+      <description summary="the list is complete"/>
+    </event>
+
+    <event name="notice">
+      <description summary="something the person should know">
+        Said once; show it briefly.
+      </description>
+      <arg name="text" type="string"/>
+    </event>
+  </interface>
+</protocol>

@@ -1,0 +1,838 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="i4_manager_v1">
+  <description summary="deciding where windows go">
+    A window manager for an i4 session. The server stores the arrangement
+    and never computes it: a manager is told what exists and says where it
+    goes, which windows show, which has the keyboard.
+
+    Served on the link socket only. An application never sees it.
+
+    A manager holds OUTPUTS, and through them windows. Several managers may
+    be attached at once, each holding different outputs: every head manages
+    the screens it brought, at no round trip.
+
+    State moves in batches, both ways. The server sends events and ends them
+    with update; the manager sends requests and ends them with commit.
+    Nothing a manager asks for takes effect before its commit, and a commit
+    takes effect whole.
+
+    A request naming an object that is gone, or one the manager no longer
+    holds, is ignored. It is never a protocol error: the manager could not
+    have known.
+
+    No message is larger than 4096 bytes, and no array argument larger than
+    2048.
+  </description>
+
+  <interface name="i4_manager_v1" version="1">
+    <description summary="the manager role">
+      Binding this global makes the peer a manager. It is sent every output
+      (output), every window (window), every session property (property),
+      what has the keyboard (keyboard), and then update.
+    </description>
+
+    <enum name="error">
+      <entry name="binding_in_use" value="0" summary="bind_* reused an id still bound"/>
+      <entry name="too_large" value="1" summary="an array argument exceeds 2048 bytes"/>
+      <entry name="commit_order" value="2" summary="a commit serial did not rise"/>
+    </enum>
+
+    <enum name="mods" bitfield="true">
+      <entry name="shift" value="1"/>
+      <entry name="ctrl" value="2"/>
+      <entry name="alt" value="4"/>
+      <entry name="super" value="8"/>
+    </enum>
+
+    <enum name="binding_state">
+      <entry name="released" value="0"/>
+      <entry name="pressed" value="1"/>
+      <entry name="interrupted" value="2" summary="another key went down while this one is held: stop repeating"/>
+    </enum>
+
+    <enum name="capabilities" bitfield="true">
+      <description summary="what this manager does when a window asks"/>
+      <entry name="menu" value="1"/>
+      <entry name="maximize" value="2"/>
+      <entry name="fullscreen" value="4"/>
+      <entry name="minimize" value="8"/>
+    </enum>
+
+    <enum name="keyboard">
+      <description summary="what has the session's keyboard"/>
+      <entry name="yours" value="0" summary="the window this manager focused"/>
+      <entry name="none" value="1" summary="nothing"/>
+      <entry name="other" value="2" summary="another manager's window"/>
+      <entry name="layer" value="3" summary="a layer surface that asked for it; the next focus takes it back"/>
+      <entry name="layer_exclusive" value="4" summary="a layer surface that keeps it: a launcher, a lock screen"/>
+    </enum>
+
+    <request name="stop">
+      <description summary="send nothing more">
+        The first half of leaving. The server may be sending window and
+        output events, each making a new object, at the moment a manager
+        decides to go; a manager that destroyed itself then could not
+        receive them. So: stop, wait for finished, destroy.
+      </description>
+    </request>
+
+    <request name="destroy" type="destructor">
+      <description summary="stop managing">
+        After finished. Every output this manager holds becomes unheld,
+        and its windows with it. They keep running, unshown, until a
+        manager takes them. Every object made through this one is gone.
+      </description>
+    </request>
+
+    <request name="commit">
+      <description summary="apply everything pending, at once">
+        Applies every pending request of this manager, on every object,
+        atomically.
+
+        The MANAGER numbers its commits. serial must be greater than the
+        last (compared as serial numbers, so it may wrap). A manager that
+        lives in a head therefore knows the number in the frame it decides,
+        and stamps its input with it (i4_input_device_v1.stamp) without
+        waiting for the server.
+
+        Presenters are sent the new scene. Frames drawn for it carry this
+        manager's scene serial; settled follows when they have all arrived.
+      </description>
+      <arg name="serial" type="uint"/>
+    </request>
+
+    <request name="expect">
+      <description summary="the size the next new window will probably get">
+        Pending until commit. When a window appears and is given to this
+        manager, the server configures it with this size at once, before
+        the manager has heard of it. The manager's next commit usually
+        places the window at exactly this size, and the application has
+        drawn only once.
+
+        Without this, a manager across a network costs every new window a
+        round trip before it learns its size. The server stores a
+        rectangle; it still decides nothing.
+
+        width or height 0 clears it: new windows pick their own size.
+      </description>
+      <arg name="output" type="object" interface="i4_manager_output_v1"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+    </request>
+
+    <request name="focus">
+      <description summary="give a window the keyboard">
+        Pending until commit. The session has one keyboard focus. The last
+        commit to set it wins; keyboard tells every manager how that came
+        out. Null: nothing has the keyboard.
+
+        A layer surface that keeps the keyboard (keyboard:
+        layer_exclusive) has it over the focus, not instead of it. The
+        focus is still stored, may still be changed, and has the keyboard
+        again when that surface goes. A manager restores nothing.
+      </description>
+      <arg name="window" type="object" interface="i4_window_v1" allow-null="true"/>
+    </request>
+
+    <request name="bind_key">
+      <description summary="take a key chord, by key">
+        Pending until commit. Input from a device of an output this manager
+        holds that matches is consumed (no application sees it) and comes
+        back as binding, for the press and for the release.
+
+        key is an evdev code. A window manager's mode (i3's "mode resize")
+        is a different set of bindings in its next commit.
+
+        A manager whose own connection is the input peer of the output
+        sees its keys before the server does and need not bind anything.
+      </description>
+      <arg name="id" type="uint" summary="the manager's name for this binding"/>
+      <arg name="mods" type="uint" enum="mods"/>
+      <arg name="key" type="uint" summary="evdev code"/>
+    </request>
+
+    <request name="bind_sym">
+      <description summary="take a key chord, by symbol">
+        As bind_key, matched on the XKB keysym the key produces in the
+        first layout of the keymap of the device it came from, with no
+        modifier held. The same binding then means the same letter on
+        every head's keyboard, and goes on working when the person
+        switches to a second layout that has no such letter.
+      </description>
+      <arg name="id" type="uint"/>
+      <arg name="mods" type="uint" enum="mods"/>
+      <arg name="keysym" type="uint"/>
+    </request>
+
+    <request name="bind_button">
+      <description summary="take a pointer button with modifiers">
+        As bind_key, for a pointer button. A manager that wants the motion
+        that follows answers the press with grab.
+      </description>
+      <arg name="id" type="uint"/>
+      <arg name="mods" type="uint" enum="mods"/>
+      <arg name="button" type="uint" summary="evdev code, BTN_LEFT = 0x110"/>
+    </request>
+
+    <request name="unbind">
+      <description summary="give a chord back">
+        Pending until commit.
+      </description>
+      <arg name="id" type="uint"/>
+    </request>
+
+    <request name="handled">
+      <description summary="go on with the input">
+        Takes effect at once. The answer to a binding or an
+        i4_decoration_v1.button with this serial: whatever the manager
+        does about it is in the commits it has already sent. Input held
+        since is now applied, under that arrangement.
+      </description>
+      <arg name="serial" type="uint"/>
+    </request>
+
+    <request name="grab">
+      <description summary="take the pointer of an output">
+        Takes effect at once. Starts a pointer operation: no application
+        has that output's pointer, its heads show shape
+        (wp_cursor_shape_device_v1.shape), and every position comes as
+        drag, until every button and finger is up (drag_end) or ungrab. A
+        grab during an operation only changes the shape.
+
+        This is interactive move and resize. It answers a binding of a
+        button, an i4_decoration_v1.button, or an asks of move or resize.
+        In each a button is down and input is held until handled, so the
+        operation begins where the press was. With nothing down it ends
+        at once, with drag_end.
+      </description>
+      <arg name="output" type="object" interface="i4_manager_output_v1"/>
+      <arg name="shape" type="uint"/>
+    </request>
+
+    <request name="ungrab">
+      <description summary="end a pointer operation early">
+        Takes effect at once. No drag_end follows.
+      </description>
+      <arg name="output" type="object" interface="i4_manager_output_v1"/>
+    </request>
+
+    <request name="warp">
+      <description summary="put the pointer somewhere">
+        Pending until commit. In the output's logical pixels, kept inside
+        it. The pointer belongs to the head, which may refuse (a phone has
+        none).
+      </description>
+      <arg name="output" type="object" interface="i4_manager_output_v1"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+    </request>
+
+    <request name="capabilities">
+      <description summary="what windows may usefully ask for">
+        Pending until commit. Applications are told
+        (xdg_toplevel.wm_capabilities), and a tiling manager's windows
+        stop offering a minimise button that does nothing. Never sent:
+        all of them.
+      </description>
+      <arg name="capabilities" type="uint" enum="capabilities"/>
+    </request>
+
+    <request name="set_property">
+      <description summary="store bytes on the session">
+        Takes effect at once. The server stores the value and never reads
+        it. Every manager is sent property. An empty value removes the key.
+
+        This is where a manager keeps what it must find again after a
+        crash, a replacement, or a move to another head.
+      </description>
+      <arg name="key" type="string"/>
+      <arg name="value" type="array"/>
+    </request>
+
+    <request name="reply">
+      <description summary="answer a message">
+        The answer to message with the same serial. It goes to the control
+        peer that sent it as i4_control_v1.told.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="body" type="array"/>
+    </request>
+
+    <event name="output">
+      <description summary="an output exists">
+        Its facts follow on the new object, before the next update.
+      </description>
+      <arg name="output" type="new_id" interface="i4_manager_output_v1"/>
+    </event>
+
+    <event name="window">
+      <description summary="a window exists">
+        Its facts follow on the new object, before the next update.
+      </description>
+      <arg name="window" type="new_id" interface="i4_window_v1"/>
+    </event>
+
+    <event name="property">
+      <description summary="a session property's value">
+        Sent for every key on binding, and whenever one changes. An empty
+        value: the key was removed.
+      </description>
+      <arg name="key" type="string"/>
+      <arg name="value" type="array"/>
+    </event>
+
+    <event name="update">
+      <description summary="the end of a batch">
+        Everything sent since the last update is one consistent state. A
+        manager decides now, and answers with requests and a commit (or
+        with nothing).
+      </description>
+    </event>
+
+    <event name="binding">
+      <description summary="a bound chord was pressed or released">
+        Not followed by update: it is not a change of state.
+
+        Input that came after it from that output's devices is held until
+        the manager answers handled(serial), or 200 ms. What a manager
+        does about a chord (move the focus, change its bindings, grab the
+        pointer) is then in force for the very next key, however fast the
+        person types. Answer every one, at once when there is nothing to
+        do.
+
+        interrupted holds nothing and its serial is 0.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="id" type="uint"/>
+      <arg name="state" type="uint" enum="binding_state"/>
+      <arg name="time" type="uint" summary="ms, the device's clock"/>
+      <arg name="output" type="object" interface="i4_manager_output_v1" summary="the device's output"/>
+    </event>
+
+    <event name="drag">
+      <description summary="where the pointer is, during an operation">
+        In the output's logical pixels. The first is where the operation
+        began. A position: only the newest matters, and a carrier may
+        drop the others. Not followed by update.
+      </description>
+      <arg name="output" type="object" interface="i4_manager_output_v1"/>
+      <arg name="x" type="fixed"/>
+      <arg name="y" type="fixed"/>
+    </event>
+
+    <event name="drag_end">
+      <description summary="every button and finger is up">
+        The operation is over; applications have the pointer again.
+      </description>
+      <arg name="output" type="object" interface="i4_manager_output_v1"/>
+    </event>
+
+    <event name="message">
+      <description summary="a control peer says something">
+        From i4_control_v1.tell, for the manager of the output it named. The
+        vocabulary is the manager's own ("split v", "workspace 3"). Answer
+        with reply.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="name" type="string"/>
+      <arg name="body" type="array"/>
+    </event>
+
+    <event name="settled">
+      <description summary="a commit is fully on screen">
+        Every shown window this commit resized has drawn at its new size,
+        or 100 ms have passed.
+      </description>
+      <arg name="serial" type="uint" summary="the commit"/>
+    </event>
+
+    <event name="keyboard">
+      <description summary="what has the keyboard now">
+        Sent on binding, and whenever it changes for this manager: another
+        manager focused a window of its own, a launcher opened or closed,
+        the screen locked. For drawing the right border, and nothing a
+        manager must act on.
+      </description>
+      <arg name="holder" type="uint" enum="keyboard"/>
+    </event>
+
+    <event name="finished">
+      <description summary="nothing more will be sent">
+        The answer to stop. Destroy this object.
+      </description>
+    </event>
+  </interface>
+
+  <interface name="i4_manager_output_v1" version="1">
+    <description summary="an output, as a manager sees it">
+      A screen some presenter made. A manager arranges windows only on
+      outputs it holds.
+    </description>
+
+    <enum name="holder">
+      <entry name="none" value="0" summary="no manager holds it"/>
+      <entry name="you" value="1"/>
+      <entry name="other" value="2" summary="another manager holds it"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="forget this object">
+        Releases the output if held.
+      </description>
+    </request>
+
+    <request name="claim">
+      <description summary="manage this output">
+        Takes effect at once; holder answers. An unheld output is always
+        given. A held one is given only with replace, and its former
+        manager is told holder(other): this is "wm --replace".
+
+        Windows on the output stay on it and change holder with it.
+      </description>
+      <arg name="replace" type="uint" summary="1: take it from its holder"/>
+    </request>
+
+    <request name="release">
+      <description summary="stop managing this output">
+        Its windows stay where they are, unheld.
+      </description>
+    </request>
+
+    <event name="id">
+      <description summary="its name in the session">
+        The number other roles call this output. Never reused.
+      </description>
+      <arg name="id" type="uint"/>
+    </event>
+
+    <event name="name">
+      <arg name="name" type="string"/>
+    </event>
+
+    <event name="mode">
+      <description summary="its size and timing">
+        Size in logical pixels. scale in 120ths (240 = 2x). refresh in mHz.
+      </description>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+      <arg name="scale" type="uint"/>
+      <arg name="refresh" type="uint"/>
+    </event>
+
+    <event name="usable">
+      <description summary="the area left for windows">
+        The output less what layer-shell surfaces (bars, docks) reserve.
+      </description>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+    </event>
+
+    <event name="local">
+      <description summary="this connection made it">
+        Sent once, with the first facts, when the presenter that made the
+        output is this same connection. A head claims its own outputs; a
+        standalone manager claims the ones nobody holds.
+      </description>
+    </event>
+
+    <event name="holder">
+      <arg name="holder" type="uint" enum="holder"/>
+    </event>
+
+    <event name="removed">
+      <description summary="the output is gone">
+        Its presenter left and the grace period passed. Its windows are
+        unheld and unshown. The object is inert; destroy it.
+      </description>
+    </event>
+  </interface>
+
+  <interface name="i4_window_v1" version="1">
+    <description summary="a window">
+      What a manager decides about: a toplevel of some application.
+
+      Every manager sees every window. Only its holder arranges it. A new
+      window is given to the manager whose control peer started it
+      (i4_control_v1.spawn); failing that, to the manager whose window has
+      the keyboard; failing that, to nobody.
+
+      A manager hears of a window when it first commits, before it has
+      drawn anything. It is hidden, and warm, until its manager shows it.
+      To let a window choose its own size and still never show it in the
+      wrong place: place it with width and height 0 while it is hidden,
+      wait for dimensions, then place it where that size belongs and show
+      it.
+
+      The size a window is advised to stay within
+      (xdg_toplevel.configure_bounds) is the usable area of the output it
+      is placed on.
+
+      Order on an output, lowest first: for each window its decorations
+      below, its content, its border, its decorations above. A window
+      told it is fullscreen is above the top layer of layer surfaces
+      (bars) and below the overlay layer; every other window is between
+      the bottom layer and the top.
+    </description>
+
+    <enum name="holder">
+      <entry name="none" value="0"/>
+      <entry name="you" value="1"/>
+      <entry name="other" value="2"/>
+    </enum>
+
+    <enum name="ask">
+      <description summary="what a window asks its manager for"/>
+      <entry name="fullscreen" value="0" summary="value: 1 enter, 0 leave"/>
+      <entry name="maximize" value="1" summary="value: 1 enter, 0 leave"/>
+      <entry name="minimize" value="2"/>
+      <entry name="move" value="3" summary="the user is dragging it"/>
+      <entry name="resize" value="4" summary="value: edges, as xdg_toplevel.resize_edge"/>
+      <entry name="attention" value="5" summary="it wants to be looked at"/>
+      <entry name="menu" value="6" summary="its window menu, as a right click on a title bar brings"/>
+    </enum>
+
+    <enum name="edges" bitfield="true">
+      <entry name="top" value="1"/>
+      <entry name="bottom" value="2"/>
+      <entry name="left" value="4"/>
+      <entry name="right" value="8"/>
+    </enum>
+
+    <enum name="layer">
+      <entry name="below" value="0" summary="under the window's content"/>
+      <entry name="above" value="1" summary="over its content and border"/>
+    </enum>
+
+    <enum name="decoration_hint">
+      <entry name="client_only" value="0" summary="it can only draw its own frame"/>
+      <entry name="prefers_client" value="1"/>
+      <entry name="prefers_none" value="2"/>
+      <entry name="either" value="3"/>
+    </enum>
+
+    <enum name="states" bitfield="true">
+      <entry name="maximized" value="1"/>
+      <entry name="fullscreen" value="2"/>
+      <entry name="resizing" value="4"/>
+      <entry name="tiled_left" value="8"/>
+      <entry name="tiled_right" value="16"/>
+      <entry name="tiled_top" value="32"/>
+      <entry name="tiled_bottom" value="64"/>
+    </enum>
+
+    <enum name="keep">
+      <entry name="warm" value="0" summary="it still draws, a few times a second"/>
+      <entry name="cold" value="1" summary="it does not draw while hidden"/>
+    </enum>
+
+    <enum name="decoration">
+      <entry name="client" value="0" summary="the application draws its own frame"/>
+      <entry name="none" value="1" summary="it draws none; border is all there is"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="forget this object">
+        The window itself is untouched.
+      </description>
+    </request>
+
+    <request name="take">
+      <description summary="hold this window">
+        Takes effect at once; holder answers. It always succeeds: every
+        manager of a session acts for the same person. The window leaves
+        its former holder's output and is unshown until placed.
+      </description>
+    </request>
+
+    <request name="give">
+      <description summary="hand this window to another output's manager">
+        Takes effect at once. The window becomes that output's holder's,
+        unshown until it places it. To an unheld output: the window is
+        unheld.
+      </description>
+      <arg name="output" type="object" interface="i4_manager_output_v1"/>
+    </request>
+
+    <request name="place">
+      <description summary="where it is, and how big">
+        Pending until commit. In the output's logical pixels. The
+        rectangle is the window's content, without border or decoration.
+        The application is asked for this size. width and height 0: it
+        chooses, and the rectangle is whatever it draws.
+
+        An application need not obey (a terminal keeps to whole
+        characters; see dimensions). What it drew is put at the
+        rectangle's top left and cut to the rectangle. Until it has drawn
+        for a new size, presenters fit what it last drew into the
+        rectangle.
+      </description>
+      <arg name="output" type="object" interface="i4_manager_output_v1"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+    </request>
+
+    <request name="show">
+      <description summary="it is on screen">
+        Pending until commit.
+      </description>
+    </request>
+
+    <request name="hide">
+      <description summary="it is not on screen">
+        Pending until commit. A warm window keeps drawing slowly and
+        presenters keep its last frame, so showing it again shows something
+        at once.
+      </description>
+      <arg name="keep" type="uint" enum="keep"/>
+    </request>
+
+    <request name="raise">
+      <description summary="above every window on its output">
+        Pending until commit.
+      </description>
+    </request>
+
+    <request name="stack_above">
+      <description summary="directly above another window">
+        Pending until commit.
+      </description>
+      <arg name="sibling" type="object" interface="i4_window_v1"/>
+    </request>
+
+    <request name="states">
+      <description summary="what the application is told it is">
+        Pending until commit. "Activated" is not here: the window with the
+        keyboard focus is the activated one.
+      </description>
+      <arg name="states" type="uint" enum="states"/>
+    </request>
+
+    <request name="decoration">
+      <description summary="who draws its frame">
+        Pending until commit. none does nothing to a window whose
+        decoration_hint is client_only.
+      </description>
+      <arg name="mode" type="uint" enum="decoration"/>
+    </request>
+
+    <request name="border">
+      <description summary="a line around it, drawn by presenters">
+        Pending until commit. Enough to show which window has the keyboard
+        on any head, with nothing drawn by the manager. Outside the placed
+        rectangle, on the named edges; a corner is drawn where two of them
+        meet. width 0 or no edge: none.
+      </description>
+      <arg name="edges" type="uint" enum="edges"/>
+      <arg name="width" type="uint" summary="logical pixels"/>
+      <arg name="argb" type="uint" summary="0xAARRGGBB, not premultiplied"/>
+    </request>
+
+    <request name="get_decoration">
+      <description summary="draw something around it">
+        A title bar, a row of tabs, a shadow: see i4_decoration_v1. Any
+        number. Among those of one layer a later one is above an earlier.
+      </description>
+      <arg name="decoration" type="new_id" interface="i4_decoration_v1"/>
+      <arg name="layer" type="uint" enum="layer"/>
+    </request>
+
+    <request name="close">
+      <description summary="ask it to close">
+        Takes effect at once. The application may refuse or ask the user.
+      </description>
+    </request>
+
+    <request name="set_property">
+      <description summary="store bytes on the window">
+        As i4_manager_v1.set_property; removed with the window.
+      </description>
+      <arg name="key" type="string"/>
+      <arg name="value" type="array"/>
+    </request>
+
+    <event name="id">
+      <description summary="its name in the session">
+        The number other roles call this window. Never reused.
+      </description>
+      <arg name="id" type="uint"/>
+    </event>
+
+    <event name="holder">
+      <description summary="who arranges it, and where it is">
+        output is the session id of the output it is placed on, 0 if none.
+      </description>
+      <arg name="holder" type="uint" enum="holder"/>
+      <arg name="output" type="uint"/>
+    </event>
+
+    <event name="app_id">
+      <arg name="app_id" type="string"/>
+    </event>
+
+    <event name="title">
+      <arg name="title" type="string"/>
+    </event>
+
+    <event name="pid">
+      <description summary="the process that made it, probably">
+        Process ids are reused. Not for anything that must be right.
+      </description>
+      <arg name="pid" type="int"/>
+    </event>
+
+    <event name="decoration_hint">
+      <description summary="which frames it can do">
+        Never sent: client_only.
+      </description>
+      <arg name="hint" type="uint" enum="decoration_hint"/>
+    </event>
+
+    <event name="parent">
+      <description summary="the window it is a dialog of">
+        Null: none.
+      </description>
+      <arg name="parent" type="object" interface="i4_window_v1" allow-null="true"/>
+    </event>
+
+    <event name="size_hints">
+      <description summary="the sizes it accepts">
+        Logical pixels. 0: no limit.
+      </description>
+      <arg name="min_width" type="int"/>
+      <arg name="min_height" type="int"/>
+      <arg name="max_width" type="int"/>
+      <arg name="max_height" type="int"/>
+    </event>
+
+    <event name="dimensions">
+      <description summary="the size it actually drew">
+        An application need not obey the size it is asked for.
+      </description>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+    </event>
+
+    <event name="asks">
+      <description summary="the window asks for something">
+        The manager decides whether it gets it.
+      </description>
+      <arg name="what" type="uint" enum="ask"/>
+      <arg name="value" type="uint"/>
+    </event>
+
+    <event name="property">
+      <arg name="key" type="string"/>
+      <arg name="value" type="array"/>
+    </event>
+
+    <event name="pointer_entered">
+      <description summary="the pointer is now over it">
+        Over its content, border or a decoration. Heard, not consumed: for
+        focus-follows-mouse. Not followed by update.
+      </description>
+    </event>
+
+    <event name="interacted">
+      <description summary="it was clicked, touched, or tapped with a pen">
+        Heard, not consumed: for click-to-focus and raising. One event for
+        every kind of pointing, so a manager needs no touch or tablet code
+        to follow them. Not followed by update.
+      </description>
+    </event>
+
+    <event name="closed">
+      <description summary="the window is gone">
+        The object is inert; destroy it.
+      </description>
+    </event>
+  </interface>
+
+  <interface name="i4_decoration_v1" version="1">
+    <description summary="pixels a manager draws around a window">
+      A title bar, a row of tabs, a shadow. The manager supplies pixels and
+      presenters draw them as they draw any node (kind decoration). So a
+      presenter that knows nothing about window managers shows a tabbed
+      layout, and the server still draws nothing.
+
+      A manager whose own head draws its chrome needs none of this, unless
+      other presenters are to show the same.
+
+      A decoration is shown, hidden and moved with its window, and is
+      gone when the window is.
+    </description>
+
+    <enum name="state">
+      <entry name="released" value="0"/>
+      <entry name="pressed" value="1"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="remove it">
+        It leaves the scene at the manager's next commit, with the rest
+        of that commit.
+      </description>
+    </request>
+
+    <request name="place">
+      <description summary="where it is">
+        Pending until commit. In logical pixels, from the top left of the
+        window's placed rectangle. It may lie outside that rectangle: a
+        title bar is at a negative y. Not drawn until placed.
+      </description>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+    </request>
+
+    <request name="input">
+      <description summary="whether the pointer can touch it">
+        Pending until commit. 1, as it starts: presses on it come to the
+        manager as button and no application sees them. 0: the pointer
+        passes through it (a shadow).
+      </description>
+      <arg name="takes" type="uint"/>
+    </request>
+
+    <request name="frame">
+      <description summary="its pixels">
+        Takes effect when it arrives, as an application's frame does:
+        pixels are content, not arrangement. pixels holds width * height * 4
+        bytes: B, G, R, A, premultiplied, rows tight, top row first. scale
+        (120ths) is what they were drawn at.
+
+        commit is the commit they were drawn for. settled for a commit
+        that resized the decoration waits for a frame that names that
+        commit or a later one.
+      </description>
+      <arg name="commit" type="uint"/>
+      <arg name="width" type="int" summary="pixels"/>
+      <arg name="height" type="int" summary="pixels"/>
+      <arg name="scale" type="uint"/>
+      <arg name="pixels" type="fd"/>
+    </request>
+
+    <event name="button">
+      <description summary="a button or a finger went down or up on it">
+        Consumed. x and y are in the decoration's logical pixels. A finger
+        or a pen is BTN_TOUCH (0x14a). Input is held as for
+        i4_manager_v1.binding: answer handled(serial).
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="button" type="uint" summary="evdev code"/>
+      <arg name="state" type="uint" enum="state"/>
+      <arg name="x" type="fixed"/>
+      <arg name="y" type="fixed"/>
+    </event>
+
+    <event name="removed">
+      <description summary="its window is gone">
+        The object is inert; destroy it.
+      </description>
+    </event>
+  </interface>
+</protocol>

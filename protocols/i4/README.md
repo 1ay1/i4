@@ -1,0 +1,237 @@
+# The i4 link protocol
+
+**Status: `i4_control_v1` is served; the other three are specified, not yet
+served.** These files define the protocol `docs/DESIGN.md` describes. i4d
+serves the control role on its peers' socket (below), and `i4-conform
+--control` checks it request by request. For everything else i4d and i4-head
+still speak the older link (`include/i4/link/protocol.hpp`). The build turns
+this XML into C++ types and compiles them with every other protocol.
+
+Not yet as the control XML says: `tell` is always answered `untold` (no
+manager can be a peer yet), `spawn` ignores `output`, and the app list is
+scanned once, at start.
+
+| File | Role | Globals |
+|------|------|---------|
+| `i4-manager-v1.xml` | decide where windows go | `i4_manager_v1` |
+| `i4-presenter-v1.xml` | show the session on a screen | `i4_presenter_v1` |
+| `i4-input-v1.xml` | type and point into it | `i4_input_v1` |
+| `i4-control-v1.xml` | start programs, talk to a manager | `i4_control_v1` |
+
+A peer binds the roles it wants. A head binds all four. A window manager
+binds `i4_manager_v1` (and `i4_control_v1` to start programs) and never
+touches a pixel. The XML is the contract; this file adds only what XML
+cannot say: how the messages are carried.
+
+## Where the manager role comes from
+
+[river](https://github.com/riverwm/river) splits the window manager out of
+the compositor with `river-window-management-v1`, and it is stable and in
+use. `i4-manager-v1.xml` was checked against it (river `main`, protocol
+version 7).
+
+Taken from it:
+
+| river | here | why |
+|-------|------|-----|
+| `stop` / `finished` | the same | a manager cannot destroy itself while `window` events with new objects are on their way |
+| input waits for the manage sequence after a binding | `binding(serial)` / `handled(serial)` | the key typed right after a chord meets what the chord did |
+| `op_start_pointer`, `op_delta`, `op_release` | `grab`, `drag`, `drag_end` | a move asked for by the window's own title bar has no binding to hang motion on |
+| `river_decoration_v1` | `i4_decoration_v1` | a presenter that knows no window manager must still show tabs and title bars |
+| layer-shell focus events, `session_locked` | `keyboard(holder)` | the manager must know a launcher or lock screen has the keyboard |
+| `set_borders(edges, ...)` | `border(edges, ...)` | i3's `hide_edge_borders` |
+| `propose_dimensions(0, 0)` | `place` with size 0 | a dialog chooses its own size |
+| `decoration_hint`, `set_capabilities`, `window_interaction`, `stop_repeat`, `pointer_warp`, `show_window_menu_requested` | `decoration_hint`, `capabilities`, `interacted`, `binding(interrupted)`, `warp`, `asks(menu)` | the same reasons |
+
+Different on purpose:
+
+- **river's manager answers when asked** (`manage_start` ... `manage_finish`,
+  then `render_start` ... `render_finish`), and a request outside a sequence
+  is a protocol error. Here a manager commits whenever it likes and numbers
+  its commits, because it may be a network away from the server and inside
+  the head, deciding in the frame of the keypress. What river's render
+  sequence gives (place a window only once its real size is known) is done
+  with `hide`, `dimensions`, `place`, `show`; what frame perfection needs is
+  `settled`.
+- **river has one manager.** Here there is one per output.
+- **river's manager is a Wayland client** and decorates with `wl_surface`s.
+  Here a manager is not a client of the application socket; a decoration's
+  pixels travel on the link as every other frame does.
+- **river has seats.** Here a session has one keyboard focus, and devices
+  belong to outputs.
+
+Not taken yet, and fitting later as new requests: clip boxes, tearing
+(`presentation_mode`), eating the next unbound key, watching modifiers,
+capture-session counts, touch-point operations distinct from the pointer's.
+
+## On one machine
+
+The link is a Unix stream socket, `$XDG_RUNTIME_DIR/i4-link`, mode 0600. It
+speaks the Wayland wire format, little-endian, with nothing added: connect,
+`wl_display.get_registry`, bind. Any Wayland client library works, and
+`wayland-scanner` generates bindings from these files.
+
+While the older link still holds that name, the socket is
+`$XDG_RUNTIME_DIR/i4-peers.<display>` (`i4d --peers NAME` to choose):
+whatever runs inside a session finds it at `i4-peers.$WAYLAND_DISPLAY`.
+
+It is a different socket from the one applications use
+(`$XDG_RUNTIME_DIR/wayland-N`). The four globals are never advertised
+there.
+
+Arguments of type `fd` are file descriptors, passed as Wayland passes them.
+A frame's pixels are the application's own memory.
+
+## Across a network
+
+Three lanes. Only the first is required.
+
+| Lane | Carries | Without it |
+|------|---------|-----------|
+| control | every message that has no `fd` argument, as a Wayland stream | (required) |
+| blob | every message that has an `fd` argument, with the bytes | (required when there are no descriptors) |
+| datagram | blobs in fragments; the newest positions; copies of recent control bytes | everything uses the first two |
+
+### The rule for `fd`
+
+Where descriptors cannot travel, **an `fd` argument is the bytes the
+descriptor would have held.** A message with one or more `fd` arguments is
+never sent on the control lane. It is sent as a *blob record*: the message
+and its bytes together.
+
+```
+blob record
+  u64  born                     which object the messages are for (below)
+  u32  message_bytes            a multiple of 4
+  u32  payloads                 the number of fd arguments in the messages, in order
+  u32  payload_bytes[payloads]
+  u8   messages[message_bytes]  whole Wayland messages, one or more, all for one object
+  u8   payload[...]             payload 0, then payload 1, ...; no padding
+```
+
+All integers are little-endian. The messages are encoded exactly as on the
+control lane; an `fd` argument takes no bytes there, as in Wayland.
+
+A record is delivered when it is complete, and is **not ordered** against
+the control lane or against other records. The protocol is written so that
+none needs to be: a frame names its node, generation and arrangement, and a
+frame for a node not yet announced is kept until it is.
+
+Wayland reuses object ids, so an id alone does not say which object an
+unordered record is for. `born` does: it is the control lane offset, on
+the side that created the object, just past the message that created it
+(the `bind`, the `get_device`, the `get_decoration`). Both sides know that
+number. The receiver:
+
+- has an object with that id and that birth: applies the record;
+- has not yet read its peer's control lane as far as `born`, and the
+  sender is the side that created the object: keeps the record until it
+  has;
+- otherwise drops it. The object is gone.
+
+A server sends `i4_output_v1.damage` events in the same record as the
+`frame` they describe, before it.
+
+The `buffer` encoding (`frame_buffer`, `i4_buffer_v1`) needs real
+descriptors and is negotiated only on one machine.
+
+### Stream carriers (TCP, WebSocket)
+
+Inside the sealed link each packet is `u32 length` + bytes, as today
+(`src/transport/channel.hpp`). The first byte of a packet names its lane:
+
+```
+0x00  control   the rest is whole Wayland messages
+0x01  blob      the rest is one blob record
+```
+
+The control lane's bytes are counted from 0 in each direction; that offset
+is what the datagram lane's tail and ack refer to.
+
+### The datagram lane (UDP, WebTransport datagrams)
+
+Each datagram is sealed as today (`src/transport/datagram.hpp`): `u64 token |
+u64 packet number | ChaCha20-Poly1305(payload)`. The payload is sections,
+back to back, to the end of the datagram:
+
+```
+section
+  u8   kind
+  u8   0
+  u16  length
+  u8   body[length]
+```
+
+| Kind | Body | Meaning |
+|------|------|---------|
+| 1 fragment | fragment header + bytes | a piece of a blob record (below) |
+| 2 tail | `u64 offset` + whole Wayland messages | a copy of the sender's control lane from `offset` |
+| 3 ack | `u64 offset` | the sender has every control byte of the peer's below `offset` |
+| 4 position | `u64 born` + `u32 sequence` + one Wayland message | `motion`, `touch_motion` or `drag`, for the object `born` names (as in a blob record; never kept, only applied or dropped); apply only if `sequence` is newer than the last applied for that object (and finger) |
+| 5 hello | empty | "I am here": keeps address mappings and radios awake |
+
+**Tail.** A sender puts in every datagram the control bytes its peer has not
+acked, oldest first, as many whole messages as fit. The receiver splices
+them in by offset and drops what it already has. The stream stays the
+truth and still carries every byte; the tail only gets there first. One
+lost packet therefore delays a key, a commit or a `shown` by nothing.
+
+**Fragments.** A blob record is cut and protected as today
+(`src/remote/frames.hpp`):
+
+```
+fragment header (20 bytes)
+  u32  frame        rises by one per record sent on this lane
+  u32  node         the node the record's frame is for; 0 if none
+  u16  index        < data_count: data; else parity of group (index - data_count)
+  u16  data_count
+  u32  total        the record's bytes
+  u16  group        data fragments per parity; the top bit (interleaved) is always set
+  u16  chunk        a full data fragment's bytes
+```
+
+Fragment `i` is in group `i % groups`; each group's parity is the XOR of its
+fragments, so one loss in a group is rebuilt on arrival. A record of one
+fragment is sent three times. The sender chooses `group` from the loss it
+is seeing. A record lost beyond repair is answered with
+`i4_output_v1.refresh`.
+
+## Frame encodings
+
+`i4_output_v1.frame` carries `size` bytes in one of:
+
+**raw.** `width * height * 4` bytes: B, G, R, A, premultiplied, rows tight,
+top row first. With the `zstd` flag, one zstd frame of exactly that. Every
+presenter takes it.
+
+**tiles.** Lossless. Only what changed since the last frame this presenter
+was sent.
+
+```
+u16  tile            a tile's side in pixels, 8..512
+u16  flags           bit 0: a move comes first
+i32  x, y, w, h, dy  only with bit 0: rows y..y+h of columns x..x+w take
+                     what was dy rows below them (dy < 0: above) before
+                     this frame. Applied before the tiles.
+u32  count
+u32  index[count]    tile indices, row-major over ceil(width / tile) columns, rising
+u32  raw_bytes       the tiles' pixels once decompressed; at most 256 MiB
+u8   zstd[...]       one zstd frame: each listed tile's pixels in order, as raw,
+                     rows tight (tiles on the right and bottom edges are smaller)
+```
+
+With the frame's `alone` flag every tile is listed and no earlier frame is
+needed.
+
+**h264, hevc.** Annex-B access units. **av1.** One temporal unit. `alone`:
+decodes without any earlier frame. Without `exact` the picture is close,
+and an exact frame follows once the node holds still.
+
+## Limits
+
+- A control message is at most 4096 bytes; an `array` argument at most 2048.
+- A blob record is at most 256 MiB.
+- Ids (output, window, node) are 32-bit, start at 1, and are never reused
+  in a session. 0 always means "none".
+- Serials and generations are compared as serial numbers: `a` is newer than
+  `b` when `(a - b) mod 2^32` is below `2^31`.

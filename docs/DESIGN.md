@@ -1,0 +1,552 @@
+# i4d as an open display server
+
+**Status: the protocol is written; the control role is served, the other
+three are not yet.** The four roles are specified in `protocols/i4/` (XML,
+plus `README.md` for how messages are carried), validated by
+`wayland-scanner`, compiled as libwayland's own generated C (a ctest), and
+compiled into C++ types by the build. i4d serves `i4_control_v1` on a second
+socket; for everything else i4d and i4-head still speak the older link.
+`ARCHITECTURE.md`
+describes what runs; this describes where the server is going, and why.
+
+## Goal
+
+i4d becomes what the X server was: mechanism with a public protocol, and no
+policy. A window manager is a client. A head is a client. Either can be
+written by anyone, in any language, on any platform (Linux, macOS, Windows,
+Android, iOS, a browser), without linking a line of i4.
+
+The test of the design is concrete:
+
+- a working window manager in under 200 lines of Python, and
+- a working head in a browser tab,
+
+both written against the published protocol only, both run in CI.
+
+## What stops this today
+
+- **Policy is in the server.** i4d runs `wm::apply` as the authority on the
+  i3 tree (`src/server/session.cpp`). Another window manager means another i4d.
+- **A head must be i4's C++.** It predicts keypresses by running the same
+  `wm::apply` on a replica (`link/predict.hpp`), so it links `wm` and `link`.
+- **The wire is not a contract.** It is derived from C++ structs
+  (`link/wire.hpp`) and checked by fingerprint at Hello: any change to any
+  struct locks out every other peer.
+- **A window is one image.** Subsurfaces, popups and layer-shell surfaces
+  are not shown, because the link has no way to say where they go.
+
+## The rule
+
+> **The server stores the arrangement. It never computes it.**
+
+i4d knows which windows exist, where each one is, in what order, which is
+visible and which has the keyboard, exactly as the X server does. It decides
+none of it. It holds no tree, no layout, no bindings file, no border colour
+and no animation.
+
+What the server does keep, because only it can: the Wayland protocol toward
+apps, client buffers, configure/ack, popup positioning, hit-testing, focus
+delivery, selections, frame callbacks, encoding, and starting processes.
+
+`cmake/layering.cmake` gets a new line to hold it: **`server` may not include
+`i4/wm/`.**
+
+## Roles
+
+A peer of the server takes one or more roles. Each is a separate interface;
+a peer binds only what it needs and what its key allows.
+
+| Role | It hears | It says | How many |
+|------|----------|---------|----------|
+| **manager** | windows appear, change, ask, close; outputs; its bindings firing; what has the keyboard | place, show, stack, focus, close; bindings; decorations; properties | one per output |
+| **presenter** | the scene on its outputs; frames | its outputs; shown / released / refresh | any number |
+| **input** | the cursor's look; whether a text field is active | keys, pointer, touch, text | any number |
+| **control** | the app list; replies | spawn; a message for a manager | any number |
+
+- **i4-head** takes all four and embeds the i3 tree (`wm`, unchanged) as its
+  manager. The manager sits where the keyboard is, so window management is
+  instant with nothing to predict and nothing to reconcile. `link/predict`
+  and the replica are deleted.
+- **i4-wm** is the same `wm` code as a standalone manager, run beside i4d.
+  It serves heads that only present: a browser tab, a phone, a TV.
+- **A third-party window manager** takes `manager` and nothing else. It
+  never touches a pixel.
+- **A third-party head** takes `presenter` + `input`. It never sees a tree.
+
+**A manager holds outputs, one manager per output.** Every head manages the
+screens it brought, so every head has instant window management, all the
+time, however many are attached.
+
+- A manager `claim`s outputs: a head its own, a standalone manager the ones
+  nobody holds. `claim(replace)` is `wm --replace`.
+- Every manager sees every window; only its holder arranges it. `take`
+  pulls a window from wherever it is ("my browser, onto my phone") and
+  always succeeds: every manager of a session acts for the same person.
+  `give(output)` hands one to another output's manager.
+- A new window goes to the manager whose control peer spawned it, else to
+  the one whose window has the keyboard, else to nobody.
+- A window whose output is gone waits, running and unshown, until a manager
+  takes it. Its properties are still on it.
+
+The price: two heads attached at once have separate workspaces, and moving a
+window between them is a hand-over, not one move in one tree. One head with
+several monitors still has one manager for all of them.
+
+## Objects
+
+- **Session.** The root. Outlives every peer.
+- **Output.** Made by a presenter: logical size, scale, refresh, what it can
+  decode. It survives a dropped connection for a grace period, so a phone
+  changing networks comes back to the same output.
+- **Window.** What the manager decides about: an `xdg_toplevel` (later an
+  X11 window). Facts the server reports: app id, title, pid, parent, min and
+  max size, what it asks for (fullscreen, maximise, move, resize, attention).
+- **Node.** A rectangle of pixels in the scene. A window's main surface is a
+  node; each subsurface and popup is a child node; a layer-shell surface or a
+  drag icon is a node with no window; a decoration is a node whose pixels
+  come from a manager. Presenters know only nodes.
+- **Content.** The stream of frames of one node.
+- **Property.** Named bytes on the session or a window. The
+  server stores them and does not read them. A manager keeps its tree here,
+  so it can crash, be replaced, or move to another head and find the layout.
+
+Ids are 32-bit, never reused within a session. A request naming a dead object
+is ignored, never an error: the peer could not have known.
+
+## The manager
+
+The split itself is not new: [river](https://github.com/riverwm/river) runs
+its window manager as a separate program over `river-window-management-v1`,
+and that protocol is stable and in use. The manager role here was checked
+against it; `protocols/i4/README.md` lists what was taken and what differs.
+The difference that matters: river's manager answers when the compositor
+asks, beside it on one machine. This one may be a network away from the
+server and inside the head, so it commits when it likes and numbers its own
+commits.
+
+State changes are batched in both directions, so no half-arranged frame is
+ever shown.
+
+```
+server  -> manager   window 7 appeared, title, hints ...   update
+manager -> server    place 7 ..., place 4 ..., focus 7     commit 12
+server  -> apps      configure (the new sizes)
+server  -> presenters  the new arrangement                 scene S
+apps    -> server    ack, commit buffers at the new size
+server  -> presenters  frames tagged S ...                 settled S
+server  -> manager                                         settled 12
+```
+
+- Per window, pending until `commit`: `place(output, x, y, w, h)`,
+  `show` / `hide`, `raise`, `stack_above(window)`, `states(tiled,
+  fullscreen, ...)`, `decoration`, `border(edges, width, argb)`. Per manager:
+  `focus(window)`. At once: `take`, `give`, `close`, properties.
+- A new window is hidden until its manager shows it. `place` with size 0
+  lets it choose its own; the manager then hears `dimensions` and places it
+  where that size belongs before anyone sees it.
+- **The manager numbers its own commits.** It does not wait to be told a
+  serial, so the head it lives in can stamp input with the commit it was
+  made under (see Input) in the same frame.
+- `expect(output, w, h)`: the size the next new window will probably get.
+  The server configures a new window with it at once and tells the manager;
+  the manager's commit usually confirms it. Without this a manager across a
+  network adds a round trip before an app learns its size. The server
+  stores a rectangle; it still computes nothing.
+- A hidden window is kept **warm** unless the manager says `cold`: it still
+  draws, a few times a second,
+  and the presenter keeps its last frame. Switching workspace shows that
+  frame at once and the current one a round trip later, not a blank.
+- A frame carries the serial of the arrangement it was drawn for.
+  `settled` says every
+  visible window has drawn for S, or 100 ms passed. A presenter may wait for
+  it (frame-perfect) or move at once and stretch old pixels (i4-head's
+  springs). The server provides the fact; the presenter picks.
+- A window that maps with no manager attached runs unshown at the size it
+  chose. A manager that attaches is sent every window, then `update`.
+- **Bindings** work as X key grabs do. `bind_key` (an evdev code),
+  `bind_sym` (a keysym, so a binding means the same letter on every head's
+  layout) and `bind_button`; matching input from the devices of an output
+  the manager holds is consumed and comes to it as `binding(serial, id,
+  pressed)`. An i3 mode is a different binding set in the next commit.
+- **Input waits for the manager's answer.** After a `binding` the server
+  holds later input from that output until `handled(serial)`, at most
+  200 ms. The key typed right after a chord meets what the chord did. A
+  manager in its head needs neither: it sees the keys first.
+- **Interactive move and resize** is `grab(output, cursor)`: the manager
+  gets every pointer position as `drag` until the buttons are up. It answers
+  a bound button, a press on a decoration, or a window asking to be moved by
+  its own title bar.
+- `keyboard(holder)` says what has the keyboard when it is not the
+  manager's own window: another manager's, a launcher, a lock screen. A
+  layer surface that keeps the keyboard has it over the focus, not instead
+  of it; the focus returns by itself.
+- **Look.** `border` is enough to show the focus on any head. Anything
+  richer (a title bar, tabs) the manager draws and hands over as pixels: a
+  **decoration**, which presenters show like any node. i4-wm serving a
+  browser tab gets its tabs that way. A manager in its own head draws its
+  chrome directly and sends decorations only if other presenters should
+  show them. The server draws nothing in either case.
+- The manager's own attributes are not echoed to its own connection. An
+  embedded manager applies its decision locally in the frame of the keypress
+  and tells the server; nothing comes back to overrule it.
+
+## The presenter
+
+A presenter is a display list player: draw these nodes, in this order, at
+these rectangles, with their newest content.
+
+- An output is described by `mode(w, h, scale, refresh)`, one `encoding`
+  per way it takes frames, one `format` per GPU layout it samples, `ready`.
+- Scene events per node: added (parent, window), geometry (rect, order,
+  transform, source crop), border, removed; then `scene(serial)`.
+- A **frame** is a header and pixels that travel together: `node,
+  generation, serial, input, size, scale, encoding, flags`, with its damage
+  before it. `input`
+  is the number of the last input the client had been given when it drew.
+  On one machine the header is an event and the pixels are fds; across a
+  network the header leads the payload on the blob or datagram lane, so a
+  frame never waits for the control stream. A frame for a node not yet
+  announced is held (the newest only) until it is.
+- `shown(node, generation, arrived, presented)`: when the frame reached the
+  head and when it reached the screen, on the head's clock. It becomes real
+  `wp_presentation` feedback, and it is what the server paces and
+  rate-controls from (see Fast). `released(node, generation)` for buffers
+  sampled in place. `refresh(node, have)` asks for a frame the head can
+  decode from what it still holds.
+
+Encodings are negotiated per output; the server picks per frame.
+
+| Encoding | Payload | Needs |
+|----------|---------|-------|
+| `raw` | BGRA8888 premultiplied, optionally zstd | nothing. **Every presenter takes it; the server always can.** |
+| `buffer` | the client's own memory, shm or dmabuf, in place | file descriptors (same machine). Zero copy, as today. |
+| `tiles` | changed tiles, zstd, plus a row move for scrolling | today's `down::Encoded` |
+| `h264`, `hevc`, `av1` | access units | a decoder; chosen for large changes, as today |
+
+For each codec a presenter says what its decoder really does: chroma (4:2:0
+or 4:4:4), bit depth, largest size, hardware or software. Most phones decode
+4:2:0 only; the server plans around that (see Fast) instead of refusing.
+
+Per-presenter state (the shadow it is diffed against, video streams,
+backlog) stays per presenter, and each presenter's encoding runs off the
+server's loop: a slow head slows nobody else. v1 frames are sRGB; other
+colour spaces arrive later as an added event.
+
+Nodes instead of one image per window keeps the zero-copy path (nothing is
+composited on the server) and lets a video subsurface travel as video while
+the page around it travels as tiles.
+
+## Input
+
+- Keys are evdev codes with the head's XKB keymap, as today. Every platform
+  maps into them once (`src/head/keys.hpp` is that table for mayag).
+- An input device belongs to an output: its positions are in that output's
+  pixels and its keys meet that output's manager's bindings first.
+- The pointer is sent in output coordinates. **The server hit-tests**: it
+  has the scene, the stacking and each surface's input region. A head never
+  needs to know what a subsurface is to deliver a click.
+- **Input is stamped with the commit it was made under**, and the server
+  applies it only after that commit. A head whose manager has just focused
+  window 7 and then sees a key will have that key typed into 7, even if
+  the key's datagram overtakes the commit.
+- Edges (key, button, touch down and up, text) are numbered and never lost.
+  Positions (pointer motion, touch motion) are absolute, so only the newest
+  matters: they go by datagram and are never resent.
+- Key repeat runs in the client, from the rate and delay it was given.
+  Network jitter never shows in a held key.
+- **Touch is first-class** (`down`, `motion`, `up`, `cancel`, by id), and so
+  is **text** (`commit(utf8)`, `preedit`), delivered through
+  `zwp_text_input_v3`. A phone's keyboard produces strings, not keycodes.
+- The cursor's look (shape, image or hidden) is an event; the head draws it
+  on its own cursor plane, as today.
+- What a manager needs for focus policy (`pointer entered window`, `window
+  interacted with`: one event for click, touch and pen) it hears without
+  consuming.
+
+## Fast
+
+"Works like native" is three promises, each measured and each a test:
+
+1. **What the head can answer alone never waits for the network.**
+2. **What the app must answer costs one round trip plus the app's own
+   drawing time, and i4 adds at most 2 ms to that at the median and one
+   refresh at the 99th percentile**, with 2% packet loss.
+3. **On one machine the split costs nothing:** zero copies, no added frame.
+
+Where it stands (measured, `REMOTE.md`): a key to its frame takes 6.5 ms
+over Wi-Fi with a 3.7 ms ping, of which about 1.3 ms is i4; a local head is
+3.8 ms key to photon. Those are the numbers this design may not regress.
+The targets in promise 2 are targets, not measurements.
+
+### Answered on the head, at once
+
+| What | How |
+|------|-----|
+| the pointer | drawn on the head's own cursor plane (today) |
+| focus, move, resize, layout, workspace | the manager is in the head |
+| a window's new size, before the app redraws | its old pixels, stretched or cropped, settle when a frame tagged with the new serial lands |
+| scrolling | predicted on the head, settled by the server's row moves (today) |
+| switching workspace | hidden windows are warm: the last frame is already there |
+| dragging a floating window | only geometry changes; no pixels are needed |
+| a held key repeating | the client repeats; the network is not involved |
+
+### So that the round trip is the only cost
+
+- **A lost packet never costs a round trip.** Every datagram carries the
+  bytes of the control stream the other side has not yet acknowledged (the
+  *control tail*): a key, a commit, a `shown`. The reliable stream stays
+  the truth; the datagram copies race ahead of it and duplicates are
+  dropped by offset. This generalises today's input-sent-twice to
+  everything small. Frame parity adapts to the loss actually seen instead
+  of a fixed one in eight.
+- **Clients draw on the head's clock, not on its acknowledgements.** Today
+  a frame callback fires when the head says `shown`
+  (`session.cpp`, `fx::FramesDone`), so a client draws one frame per round
+  trip: at a 40 ms round trip that is 25 frames a second whatever the
+  screen can do. Instead the server runs each output's frame clock itself,
+  locked to the head's refresh from the times in `shown`, and lets as many
+  frames be in flight as the round trip needs. Callbacks are phased so a
+  frame lands at the head just before it latches, not just after.
+- **The queue is always empty.** Today a frame's datagrams leave in one
+  burst (`Host::send_frame`), and the only brake is that a client draws
+  once per `shown`. Taking that brake off (above) makes a real one
+  necessary. The server paces what it sends, estimates the path from
+  `arrived` times (delay rising means back off, before anything is lost),
+  and when it cannot send a frame it drops it for the next one: a head is
+  shown the newest frame, never a backlog.
+- **Exactness is progressive, sharpness is not.** Text and small changes
+  are always lossless tiles. When a large change cannot fit the path, or
+  the head decodes 4:2:0 only, it goes as video marked `exact = false` and
+  the server owes an exact frame as soon as the picture holds still. What
+  is on screen is correct within a fraction of a second, and the head can
+  tell which it has.
+- **A lost video frame does not cost a keyframe.** The head names the last
+  frame it decoded; the encoder predicts from that one. `refresh` and a
+  keyframe remain for a head that has nothing.
+- **Opening a window costs no extra round trip** (`expect`), and input is
+  never typed into the scene before last (the commit stamp).
+- **One machine, no copies, no extra pass.** fds as today. Because the
+  scene is nodes, a head that is itself a Wayland client can hand each
+  node's buffer to its own compositor as a subsurface: nothing is drawn
+  twice and a fullscreen window can be scanned out directly. This is what
+  nodes make possible; it is head work, and not built.
+
+### Measured by the protocol itself
+
+Every frame carries `input`, the last input its client had been sent when
+it committed. So every head knows its own key-to-frame time, continuously,
+with no probe: it is the time from sending input *n* to showing the first
+frame with `input >= n`. (The server cannot see whether the client had read
+the key, only that it had been sent it; a frame committed in between is
+counted as the answer. That is the one way the number can flatter.)
+
+This part is built, on today's link: `link::down::Content::input`, and
+i4-head's key-to-photon now closes on the frame that answers the key
+rather than on the next frame of any kind.
+
+`i4-conform --latency` starts a real i4d, an app that answers every key
+with one changed tile, and a head with no screen, and types over each link
+in turn: the local socket, the network port directly, and that port through
+a simulated path (LAN, Wi-Fi with 1% loss, mobile with 2%). It reports the
+time per key and how much of it is i4's: what is left after the path's own
+round trip and the app's drawing. `--check` fails when that share breaks
+promise 2. It runs in ctest without `--check`, where it fails on a frame
+whose `input` is wrong or a key nobody answers; the budget is switched on
+there once the code keeps it on a quiet machine. `i4-conform --encode WxH`
+gives the encoder's cost for one typed letter in CPU time, which a busy
+machine does not change.
+
+What measuring found, both fixed:
+
+- **A head on the same machine was slower than one across the network.**
+  The local link cleared room for its largest packet (4 MB) on every
+  receive, in i4d and in the head: 2.6 to 2.9 ms a key at the median, now
+  0.25 ms. `tests/test_transport.cpp` holds it there, in CPU time.
+- **A typed letter cost a pass over the whole window.** The encoder for a
+  head across a network now reads only the rows the client damaged since
+  the frame that head holds (`Surface::damage`, by commit, so a head that
+  skipped frames gets the union): one changed tile costs 0.18 ms of CPU at
+  1920x1080 instead of 1.6, and 0.37 ms at 3840x2160 instead of 5.6. A
+  client that changes more than it damages shows stale pixels, as it would
+  on any compositor; `I4D_NO_DAMAGE=1` reads every row to tell.
+
+Not yet known: whether promise 2 holds. The machine these were taken on
+was never quiet (load 20 to 40 on 12 cores). The local link's 90th
+percentile there is 2.5 to 2.8 ms against a median of 0.25, a step the
+size of a scheduler slice, which is probably what it is; and medians over
+the simulated paths came out between 0.4 and 2.4 ms from run to run.
+
+## Wire
+
+**One schema, in Wayland's protocol XML**, in `protocols/i4/`. The XML is the
+contract; `tools/wlgen.py` already turns XML into the C++ types, and the
+`wl` layer already serves Wayland. i4d's link becomes more globals served by
+the same code, on a second socket that apps cannot reach.
+`protocols/i4/README.md` gives every byte below.
+
+The control stream is **strictly the Wayland wire format** (little-endian).
+So on the same machine a manager is a plain Wayland client: connect to
+`$XDG_RUNTIME_DIR/i4-link`, bind `i4_manager_v1`, done, with libwayland,
+wayland-rs, pywayland or forty lines of hand-written codec. The local socket
+changes from `SOCK_SEQPACKET` to `SOCK_STREAM` for this.
+
+Wayland messages are small, so pixels never ride in them. They ride in
+arguments of type `fd`, and one rule covers every carrier: **where file
+descriptors cannot travel, an `fd` argument is the bytes the descriptor
+would have held.** The messages are the same on one machine and across the
+world; only how an `fd` gets there differs. A message with an `fd` travels
+with its bytes as one record, so a frame never waits for the control stream.
+
+| Lane | Carries | If absent |
+|------|---------|-----------|
+| control | every message without an `fd`, as a Wayland stream | — (required) |
+| blob | every message with an `fd`, and its bytes | descriptors are passed (one machine) |
+| datagram | blobs in fragments with parity; newest positions; the control tail | everything uses the first two |
+
+| Carrier | Control | Blob | Datagram | Trust |
+|---------|---------|------|----------|-------|
+| Unix socket | stream | fds | — | file permissions |
+| TCP + UDP (today's) | framed in the sealed stream | same stream, or UDP | UDP | device key |
+| WebTransport | one stream | streams | datagrams | TLS + device key |
+| WebSocket | framed | framed | — | TLS + device key |
+
+The one thing that needs real descriptors, sharing a client's buffer in
+place, is an encoding a presenter offers only on one machine. `remote/frames.hpp` (fragments, XOR parity) is kept
+as the datagram lane's frame format, and `up::Sequenced` grows into the
+control tail; both are written down as bytes.
+
+## Identity
+
+- Apps connect to `wayland-N`. They see no privileged global, ever.
+- A local peer connects to `i4-link`; the socket's mode is the check.
+  (Until the older link gives up that name: `i4-peers.<display>`.)
+- A remote peer has its **own key**. Pairing shows a one-time code (a QR
+  code for a phone); the server then stores that device's public key with
+  the roles it was granted. One device can be revoked, and a key can grant
+  `presenter` alone: a screen someone may watch but not type into.
+- A reconnect within the grace period resumes its outputs without a new
+  pairing or a keyframe storm.
+
+Today's shared `~/.config/i4/remote.key` keeps working until this lands.
+
+## Evolution
+
+- Interfaces are versioned as Wayland's are: `i4_manager_v1`, requests and
+  events carry `since`. A peer binds the lowest version both sides have.
+- Additions only. A break is a `_v2` served beside `_v1` for a deprecation
+  window. The fingerprint at Hello is deleted.
+- `I4_DEBUG=1` prints the conversation, like `WAYLAND_DEBUG`.
+- `i4-conform` plays scripted sessions (fake apps, fake outputs) against a
+  manager or a presenter and checks what it does. It is the definition of
+  "implements the protocol", and the two reference clients below run under it.
+
+## The smallest clients
+
+A window manager, whole (monocle: every window fullscreen, newest on top):
+
+```
+arrange():
+    for w in windows:    w.hide(warm)
+    top = windows.last
+    top.place(output, 0, 0, output.w, output.h); top.show(); focus(top)
+    commit(n++)
+
+on window(w):            windows.push(w)
+on closed(w):            windows.remove(w)
+on update:               arrange()
+on binding(s, NEXT, pressed):   windows.rotate(); arrange()
+on binding(s, ...):      handled(s)
+```
+
+That is also a complete phone window manager. A head, whole: declare an
+output with `encodings = [raw]`; keep a map of nodes; on `frame`, copy pixels
+into the node's image; each refresh, draw nodes in order and send `shown`;
+forward touches.
+
+## What changes in the code
+
+| Today | Becomes |
+|-------|---------|
+| `wm::apply`, `arrange`, bindings | unchanged; used by i4-head and i4-wm, never by i4d |
+| `session.cpp` holding `wm::State` | a scene store: windows, nodes, rects, order, focus, properties |
+| `down::Welcome`, `Applied`, `up::Request`, `Replica`, `link/predict` | deleted; the manager interface replaces them |
+| `wm::Effect` `Spawn`, `Close` | `control.spawn`, `manager.close` |
+| `up::Key` ... `Scroll`, `Keyboard`, `Modifiers` | the input interface, plus touch and text |
+| `up::Caps` | `i4_output_v1` `mode`, `encoding`, `format` |
+| `up::Shown`, `Released`, `Refresh` | the same three requests, per node |
+| `down::Content` and its four layouts | `frame` and the encodings table, per node, plus `raw` |
+| `down::Cursor`, `Apps`, `Notice` | events on input and control |
+| `link/wire.hpp` and the fingerprint | types generated from `protocols/i4/*.xml` |
+| head handling in `host*.cpp` | globals on the link socket, served by `wl` |
+| `i4-watch` | a `control` client (and the protocol's `xev`) |
+
+The transport's sealing, the tile and video codecs, the GPU diff, and the
+whole Wayland side toward apps stay as they are.
+
+## What it costs
+
+- **Two heads at once are two desks.** Today two heads share one tree and
+  both predict. Here each manages its own screens, instantly, with its own
+  workspaces; a window crosses between them by `take` or `give`.
+- **A presenter composites nodes.** More than blitting one image per
+  window, though it is drawing rectangles in list order.
+- **A manager far from its head is laggy.** i4-wm beside i4d serving a
+  remote browser tab pays a round trip per keypress. Any head that wants
+  instant management embeds its manager, as i4-head does.
+- **Warm windows draw while hidden.** A few frames a second each, so a
+  workspace switch is never blank. A manager may turn it off per window.
+- **The server keeps a clock per output and a rate estimate per presenter.**
+  More state than firing a callback on `shown`, and it has to be right:
+  too eager fills the link, too shy wastes the screen.
+- **The link is privileged.** A manager sees every title; an input peer can
+  type anywhere. Hence roles per key, and a socket apps cannot open.
+
+## Order of work
+
+Each step leaves ctest green and i4-head working.
+
+1. ~~Write the XML for the four roles.~~ Done: `protocols/i4/`, and
+   checked against river's `river-window-management-v1` (version 7).
+2. ~~`input` on every frame, and `i4-conform --latency` over a simulated
+   link, against today's code.~~ Done, and the encoder is given the
+   client's damage. Still open from it: turn `--check` on in ctest, once
+   it has been run on a quiet machine.
+3. Put the link on the Wayland wire: generate its types from the XML, serve
+   it from `wl`, drop the fingerprint. Messages still mean what they mean today.
+   Begun: i4d has the second socket (`i4-peers.<display>`, mode 0600, no
+   application global on it and no i4 global on the applications') and
+   serves `i4_control_v1` there; `i4-conform --control` is its test. Next:
+   `i4-watch` as a control client, then input, then the presenter.
+4. Split `session.cpp`: scene store in the server, `wm` behind the manager
+   interface, first as an in-process peer inside i4d.
+5. Move the manager into i4-head; ship i4-wm; delete `link/predict`; add the
+   layering rule. Commit stamps and `expect` land here, with the manager.
+6. The server's frame clock, pacing and rate control; the control tail;
+   adaptive parity.
+7. Nodes: subsurfaces, popups, layer-shell, decorations.
+8. `raw`, the Python manager and the browser head in CI.
+9. Progressive exactness and video without keyframes; codec profiles.
+10. Device keys and grants; WebTransport; touch and text; clipboard.
+
+## Not in this design
+
+Audio, printing, and X11 clients (Xwayland fits as more windows later).
+Clipboard between head and session is a fifth role with the shape of
+`wl_data_device`, deferred to step 10.
+
+## Choices made
+
+1. **Strict Wayland wire for control**, rather than a new encoding. It buys
+   every existing Wayland library for local managers; it costs the separate
+   blob lane.
+2. **One manager per output**, rather than one per session: every head is
+   instant. Decided for speed; the price is under "What it costs".
+3. **Nodes composited by the presenter**, rather than windows flattened on
+   the server.
+4. **The server draws nothing.** `border` is in the protocol so the focus
+   shows on any head; everything else a manager wants seen it sends as
+   decoration pixels. No fonts, themes or title bars in i4d.
+5. **A manager commits when it likes**, rather than when asked as river's
+   does: it can then live in the head and decide in the frame of the
+   keypress. Held input (`handled`) and `settled` give back the two things
+   river's sequences are for.

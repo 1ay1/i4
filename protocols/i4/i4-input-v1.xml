@@ -1,0 +1,313 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="i4_input_v1">
+  <description summary="typing and pointing into a session">
+    An input peer sends what a person does at a keyboard, pointer or touch
+    screen. The server decides what it lands on: it has the scene, the
+    stacking and every surface's input region, so a peer sends positions on
+    an output and never needs to know what is under them.
+
+    Served on the link socket only. An application never sees it.
+
+    Two kinds of request:
+
+    EDGES change something and must each arrive, once, in order: a key, a
+    button, a scroll step, a touch going down or up, text. Each carries a
+    serial the device chooses, rising by one.
+
+    POSITIONS say where something is now: the pointer, a finger. Only the
+    newest matters, so a carrier may send them unreliably and never resend
+    one.
+  </description>
+
+  <interface name="i4_input_v1" version="1">
+    <description summary="the input role">
+      Binding this global makes the peer an input peer.
+    </description>
+
+    <request name="destroy" type="destructor"/>
+
+    <request name="get_device">
+      <description summary="the input devices at one output">
+        Positions from the device are in that output's logical pixels, and
+        its keys are matched against the bindings of that output's manager
+        before any application sees them. output is the session id
+        (i4_output_v1.id); it need not be this connection's own.
+      </description>
+      <arg name="device" type="new_id" interface="i4_input_device_v1"/>
+      <arg name="output" type="uint"/>
+    </request>
+  </interface>
+
+  <interface name="i4_input_device_v1" version="1">
+    <description summary="a keyboard, pointer and touch screen">
+      Keys are evdev codes on every platform: each head maps its own
+      system's keys into them once.
+    </description>
+
+    <enum name="error">
+      <entry name="serial_order" value="0" summary="an edge's serial did not rise by one"/>
+    </enum>
+
+    <enum name="keymap_format">
+      <entry name="xkb_v1" value="1" summary="libxkbcommon's text format, NUL-terminated"/>
+    </enum>
+
+    <enum name="state">
+      <entry name="released" value="0"/>
+      <entry name="pressed" value="1"/>
+    </enum>
+
+    <enum name="mods" bitfield="true">
+      <entry name="shift" value="1"/>
+      <entry name="ctrl" value="2"/>
+      <entry name="alt" value="4"/>
+      <entry name="super" value="8"/>
+    </enum>
+
+    <enum name="stamp">
+      <entry name="commit" value="0" summary="a commit of this connection's own manager"/>
+      <entry name="scene" value="1" summary="a scene serial of the device's output"/>
+    </enum>
+
+    <enum name="axis_stop" bitfield="true">
+      <entry name="x" value="1"/>
+      <entry name="y" value="2"/>
+    </enum>
+
+    <enum name="text_field">
+      <entry name="none" value="0" summary="no text field has the keyboard"/>
+      <entry name="text" value="1"/>
+      <entry name="password" value="2"/>
+      <entry name="number" value="3"/>
+      <entry name="url" value="4"/>
+      <entry name="terminal" value="5"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="the device is gone">
+        Every key and button it held is released.
+      </description>
+    </request>
+
+    <request name="keymap">
+      <description summary="the keyboard's layout, whole">
+        Applications get exactly the layout the person types on, and
+        modifiers is then masks into this keymap.
+      </description>
+      <arg name="format" type="uint" enum="keymap_format"/>
+      <arg name="fd" type="fd"/>
+      <arg name="size" type="uint"/>
+    </request>
+
+    <request name="keymap_names">
+      <description summary="the keyboard's layout, by name">
+        For a head with no XKB of its own (a phone, a browser, a Mac): the
+        server builds the keymap. Empty strings take the default. With
+        this, send mods, not modifiers.
+      </description>
+      <arg name="rules" type="string"/>
+      <arg name="model" type="string"/>
+      <arg name="layout" type="string"/>
+      <arg name="variant" type="string"/>
+      <arg name="options" type="string"/>
+    </request>
+
+    <request name="repeat">
+      <description summary="how a held key repeats">
+        rate in keys a second, 0 for none; delay in ms. The application
+        does the repeating, from these: no network is involved in a held
+        key.
+      </description>
+      <arg name="rate" type="int"/>
+      <arg name="delay" type="int"/>
+    </request>
+
+    <request name="stamp">
+      <description summary="what the person was looking at">
+        Input after this was made under the named arrangement. The server
+        applies it only once that arrangement is in force. So a key
+        pressed in the frame a manager moved the focus goes to the newly
+        focused window, even when the key overtakes the commit on the way.
+
+        A head that holds its output's manager names its own commits. Any
+        other names the last i4_output_v1.scene it showed.
+      </description>
+      <arg name="kind" type="uint" enum="stamp"/>
+      <arg name="value" type="uint"/>
+    </request>
+
+    <request name="key">
+      <description summary="edge: a key went down or up">
+        Presses and releases are separate and real: a key held on the head
+        is held in the application.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="time" type="uint" summary="ms, the device's clock"/>
+      <arg name="key" type="uint" summary="evdev code"/>
+      <arg name="state" type="uint" enum="state"/>
+    </request>
+
+    <request name="modifiers">
+      <description summary="the exact XKB modifier state">
+        Masks into the keymap sent with keymap. Forwarded unchanged.
+      </description>
+      <arg name="depressed" type="uint"/>
+      <arg name="latched" type="uint"/>
+      <arg name="locked" type="uint"/>
+      <arg name="group" type="uint"/>
+    </request>
+
+    <request name="mods">
+      <description summary="which modifiers are held, coarsely">
+        For a device that sent keymap_names: the server derives the masks.
+      </description>
+      <arg name="mods" type="uint" enum="mods"/>
+    </request>
+
+    <request name="motion">
+      <description summary="position: the pointer is here"/>
+      <arg name="time" type="uint"/>
+      <arg name="x" type="fixed"/>
+      <arg name="y" type="fixed"/>
+    </request>
+
+    <request name="button">
+      <description summary="edge: a pointer button went down or up"/>
+      <arg name="serial" type="uint"/>
+      <arg name="time" type="uint"/>
+      <arg name="button" type="uint" summary="evdev code, BTN_LEFT = 0x110"/>
+      <arg name="state" type="uint" enum="state"/>
+    </request>
+
+    <request name="axis">
+      <description summary="edge: one step of scrolling">
+        As a wl_pointer frame of axis events has it: smooth deltas, wheel
+        steps in 120ths of a detent (0 when the source is not a wheel),
+        and which axes stopped (for kinetic scrolling). source is
+        wl_pointer.axis_source.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="time" type="uint"/>
+      <arg name="source" type="uint"/>
+      <arg name="dx" type="fixed"/>
+      <arg name="dy" type="fixed"/>
+      <arg name="dx120" type="int"/>
+      <arg name="dy120" type="int"/>
+      <arg name="stop" type="uint" enum="axis_stop"/>
+    </request>
+
+    <request name="touch_down">
+      <description summary="edge: a finger touched the screen"/>
+      <arg name="serial" type="uint"/>
+      <arg name="time" type="uint"/>
+      <arg name="id" type="int" summary="names this finger until it lifts"/>
+      <arg name="x" type="fixed"/>
+      <arg name="y" type="fixed"/>
+    </request>
+
+    <request name="touch_motion">
+      <description summary="position: a finger is here"/>
+      <arg name="time" type="uint"/>
+      <arg name="id" type="int"/>
+      <arg name="x" type="fixed"/>
+      <arg name="y" type="fixed"/>
+    </request>
+
+    <request name="touch_up">
+      <description summary="edge: a finger lifted"/>
+      <arg name="serial" type="uint"/>
+      <arg name="time" type="uint"/>
+      <arg name="id" type="int"/>
+    </request>
+
+    <request name="touch_cancel">
+      <description summary="edge: the touches were not for the session">
+        The head took them as a gesture of its own. Every finger is gone.
+      </description>
+      <arg name="serial" type="uint"/>
+    </request>
+
+    <request name="text">
+      <description summary="edge: text was entered">
+        From an input method or an on-screen keyboard, which produce
+        strings, not keys. It reaches the application as text input where
+        it accepts that, and as key presses otherwise.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="text" type="string"/>
+    </request>
+
+    <request name="preedit">
+      <description summary="text being composed, not yet entered">
+        Replaces the last preedit; the next text ends it. cursor_begin and
+        cursor_end are byte offsets into text. Empty: nothing is being
+        composed.
+      </description>
+      <arg name="text" type="string"/>
+      <arg name="cursor_begin" type="int"/>
+      <arg name="cursor_end" type="int"/>
+    </request>
+
+    <request name="delete_surrounding">
+      <description summary="edge: remove text around the caret">
+        Bytes before and after it, as an input method's backspace does.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="before" type="uint"/>
+      <arg name="after" type="uint"/>
+    </request>
+
+    <event name="cursor_shape">
+      <description summary="the pointer should look like this">
+        wp_cursor_shape_device_v1.shape. The head draws it from its own
+        theme, on its own cursor: the pointer moves at the speed of the
+        machine the head runs on and never waits on the link.
+
+        During a manager's pointer operation (i4_manager_v1.grab) it is
+        the shape the manager named.
+      </description>
+      <arg name="shape" type="uint"/>
+    </event>
+
+    <event name="warp">
+      <description summary="put the pointer here">
+        A manager asked (i4_manager_v1.warp). In the output's logical
+        pixels. A head with no pointer of its own to move ignores it.
+      </description>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+    </event>
+
+    <event name="cursor_image">
+      <description summary="the pointer is this picture">
+        B,G,R,A bytes, premultiplied, rows tight: width * height * 4 of
+        them in pixels. The hotspot is in its pixels. At most 512 x 512.
+      </description>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+      <arg name="hot_x" type="int"/>
+      <arg name="hot_y" type="int"/>
+      <arg name="pixels" type="fd"/>
+    </event>
+
+    <event name="cursor_hidden">
+      <description summary="no pointer">
+        A game, a video playing.
+      </description>
+    </event>
+
+    <event name="text_field">
+      <description summary="whether text is wanted, and where">
+        The application with the keyboard has a text field active, or no
+        longer does. A phone shows or hides its keyboard on this. The
+        rectangle is the caret, in the output's logical pixels: where an
+        input method puts its candidates.
+      </description>
+      <arg name="kind" type="uint" enum="text_field"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+    </event>
+  </interface>
+</protocol>

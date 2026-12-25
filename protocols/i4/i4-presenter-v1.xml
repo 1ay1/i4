@@ -1,0 +1,420 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="i4_presenter_v1">
+  <description summary="showing a session on a screen">
+    A presenter owns a screen. It tells the session the screen exists, is
+    sent what to draw on it, and says when each frame was seen.
+
+    Served on the link socket only. An application never sees it.
+
+    What a presenter is sent is a display list. A NODE is a rectangle of
+    pixels: a window's surface, a subsurface, a popup, a bar. Draw every
+    shown node at its rectangle, lowest order first, with the newest frame
+    it has. A presenter needs to know nothing else about windows.
+
+    Pixels are in arguments of type fd. On one machine that is a file
+    descriptor (the application's own memory, not a copy). On a carrier
+    that cannot pass descriptors the bytes the descriptor would have held
+    travel instead, beside the message, as protocols/i4/README.md lays out.
+    The messages are the same.
+
+    Node ids, window ids and output ids are the session's, never reused.
+    A request naming a node that is gone is ignored.
+  </description>
+
+  <interface name="i4_presenter_v1" version="1">
+    <description summary="the presenter role">
+      Binding this global makes the peer a presenter.
+    </description>
+
+    <request name="destroy" type="destructor">
+      <description summary="stop presenting">
+        Outputs already made live on until destroyed.
+      </description>
+    </request>
+
+    <request name="create_output">
+      <description summary="a screen">
+        Describe it with mode, encoding and format, then ready.
+
+        resume is the token of an output this presenter made on an earlier
+        connection, or empty. Within the grace period after a connection
+        drops (a phone changing networks) the same output comes back: same
+        id, same windows, same manager, and frames continue from what the
+        presenter says it still has (refresh).
+      </description>
+      <arg name="output" type="new_id" interface="i4_output_v1"/>
+      <arg name="name" type="string" summary="for people: 'laptop', 'Pixel 9'"/>
+      <arg name="resume" type="array"/>
+    </request>
+  </interface>
+
+  <interface name="i4_output_v1" version="1">
+    <description summary="one screen of a presenter">
+      Requests describe the screen and acknowledge frames; events are the
+      scene on it and the frames of its nodes.
+    </description>
+
+    <enum name="error">
+      <entry name="not_ready" value="0" summary="acknowledged a frame before ready"/>
+      <entry name="no_raw" value="1" summary="ready without the raw encoding"/>
+    </enum>
+
+    <enum name="encoding">
+      <description summary="how a frame's pixels are carried">
+        Every presenter takes raw; the server can always produce it.
+        Everything else is an optimisation the two agree on.
+      </description>
+      <entry name="raw" value="0" summary="B,G,R,A bytes, premultiplied, rows tight"/>
+      <entry name="buffer" value="1" summary="the application's own memory, in place (frame_buffer)"/>
+      <entry name="tiles" value="2" summary="changed tiles, lossless; see README"/>
+      <entry name="h264" value="3" summary="Annex-B access units"/>
+      <entry name="hevc" value="4" summary="Annex-B access units"/>
+      <entry name="av1" value="5" summary="a temporal unit of OBUs"/>
+    </enum>
+
+    <enum name="chroma">
+      <entry name="none" value="0" summary="not a video encoding"/>
+      <entry name="yuv420" value="1"/>
+      <entry name="yuv444" value="2"/>
+    </enum>
+
+    <enum name="kind">
+      <entry name="window" value="0" summary="a window's main surface"/>
+      <entry name="subsurface" value="1"/>
+      <entry name="popup" value="2" summary="a menu, a tooltip"/>
+      <entry name="layer" value="3" summary="a bar, a wallpaper, a lock screen"/>
+      <entry name="drag_icon" value="4"/>
+      <entry name="decoration" value="5" summary="pixels a manager drew around a window"/>
+    </enum>
+
+    <enum name="edges" bitfield="true">
+      <entry name="top" value="1"/>
+      <entry name="bottom" value="2"/>
+      <entry name="left" value="4"/>
+      <entry name="right" value="8"/>
+    </enum>
+
+    <enum name="visibility">
+      <entry name="hidden" value="0" summary="keep its last frame; do not draw it"/>
+      <entry name="shown" value="1"/>
+    </enum>
+
+    <enum name="flags" bitfield="true">
+      <entry name="exact" value="1" summary="these are exactly the pixels the application drew"/>
+      <entry name="alone" value="2" summary="decodes without any earlier frame"/>
+      <entry name="alpha" value="4" summary="alpha is meaningful; else the node is opaque"/>
+      <entry name="zstd" value="8" summary="raw only: the bytes are one zstd frame"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="the screen is gone for good">
+        No grace period: its windows are unshown at once.
+      </description>
+    </request>
+
+    <request name="mode">
+      <description summary="its size and timing">
+        Size in logical pixels. scale in 120ths (240 = 2x): applications
+        render at it, so text is as sharp as a local application's.
+        refresh in mHz. Takes effect at ready; may be sent again when the
+        screen changes.
+      </description>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+      <arg name="scale" type="uint"/>
+      <arg name="refresh" type="uint"/>
+    </request>
+
+    <request name="encoding">
+      <description summary="a way this screen can take frames">
+        Once per encoding, most wanted first. For a video encoding say
+        what the decoder truly does: its chroma, bit depth, largest frame,
+        and whether it is hardware. The server plans around a 4:2:0
+        software decoder; it does not refuse it. For the others the last
+        five arguments are 0.
+      </description>
+      <arg name="encoding" type="uint" enum="encoding"/>
+      <arg name="chroma" type="uint" enum="chroma"/>
+      <arg name="depth" type="uint" summary="bits per channel"/>
+      <arg name="max_width" type="uint"/>
+      <arg name="max_height" type="uint"/>
+      <arg name="hardware" type="uint" summary="1: decoded by hardware"/>
+    </request>
+
+    <request name="format">
+      <description summary="a GPU buffer layout this screen samples in place">
+        For the buffer encoding: a DRM fourcc and modifier. Applications
+        are offered exactly these, so they render into memory the screen
+        can show as it is.
+      </description>
+      <arg name="fourcc" type="uint"/>
+      <arg name="modifier_hi" type="uint"/>
+      <arg name="modifier_lo" type="uint"/>
+    </request>
+
+    <request name="ready">
+      <description summary="the description is complete">
+        The first ready makes the output exist: id and token follow, then
+        the scene. A later one applies changes sent since the last.
+      </description>
+    </request>
+
+    <request name="shown">
+      <description summary="a frame reached the screen">
+        Times are microseconds on the presenter's own clock: when the
+        frame's last byte arrived, and when it was on the screen.
+
+        The server runs this output's frame clock from these (it does not
+        wait for a shown before letting an application draw again), paces
+        and limits what it sends from them, and reports them to the
+        application as presentation feedback. A presenter that skipped
+        frames acknowledges the one it showed.
+      </description>
+      <arg name="node" type="uint"/>
+      <arg name="generation" type="uint"/>
+      <arg name="arrived_hi" type="uint"/>
+      <arg name="arrived_lo" type="uint"/>
+      <arg name="presented_hi" type="uint"/>
+      <arg name="presented_lo" type="uint"/>
+    </request>
+
+    <request name="released">
+      <description summary="frames up to this one are no longer read">
+        For the buffer encoding: the application may write that memory
+        again. A presenter sampling it on a GPU says so only once the GPU
+        has finished.
+      </description>
+      <arg name="node" type="uint"/>
+      <arg name="generation" type="uint"/>
+    </request>
+
+    <request name="refresh">
+      <description summary="send a frame I can decode">
+        A frame was lost beyond repair, or never arrived. have is the last
+        generation of the node the presenter holds whole, 0 for none: the
+        next frame predicts from that one, or stands alone. node 0: every
+        node.
+      </description>
+      <arg name="node" type="uint"/>
+      <arg name="have" type="uint"/>
+    </request>
+
+    <event name="id">
+      <description summary="its name in the session"/>
+      <arg name="id" type="uint"/>
+    </event>
+
+    <event name="token">
+      <description summary="for coming back">
+        Give this to create_output on a later connection to resume this
+        output.
+      </description>
+      <arg name="token" type="array"/>
+    </event>
+
+    <event name="node">
+      <description summary="a node exists">
+        parent 0: it is placed on the output. Otherwise it belongs to that
+        node and goes when it goes. window is the window it is part of, 0
+        for none.
+      </description>
+      <arg name="node" type="uint"/>
+      <arg name="parent" type="uint"/>
+      <arg name="window" type="uint"/>
+      <arg name="kind" type="uint" enum="kind"/>
+    </event>
+
+    <event name="geometry">
+      <description summary="where a node is">
+        In the output's logical pixels, already resolved: a child's
+        position is not relative to its parent. Draw in rising order.
+      </description>
+      <arg name="node" type="uint"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+      <arg name="order" type="int"/>
+    </event>
+
+    <event name="source">
+      <description summary="which part of its frames a node shows">
+        A transform (as wl_output.transform) and a rectangle of the frame,
+        in buffer pixels. Not sent: the whole frame, untransformed.
+      </description>
+      <arg name="node" type="uint"/>
+      <arg name="transform" type="uint"/>
+      <arg name="x" type="fixed"/>
+      <arg name="y" type="fixed"/>
+      <arg name="width" type="fixed"/>
+      <arg name="height" type="fixed"/>
+    </event>
+
+    <event name="border">
+      <description summary="a line around a node">
+        Outside its rectangle, on the named edges; a corner where two of
+        them meet. width 0 or no edge: none.
+      </description>
+      <arg name="node" type="uint"/>
+      <arg name="edges" type="uint" enum="edges"/>
+      <arg name="width" type="uint"/>
+      <arg name="argb" type="uint" summary="0xAARRGGBB, not premultiplied"/>
+    </event>
+
+    <event name="visibility">
+      <arg name="node" type="uint"/>
+      <arg name="visibility" type="uint" enum="visibility"/>
+    </event>
+
+    <event name="remove">
+      <description summary="a node is gone">
+        And every node under it. Its frames may be freed.
+      </description>
+      <arg name="node" type="uint"/>
+    </event>
+
+    <event name="scene">
+      <description summary="the end of a batch of scene events">
+        Everything since the last scene is one arrangement; show it whole.
+        serial numbers the arrangements of this output and rises by one.
+
+        A presenter whose own connection holds this output's manager has
+        already drawn what it decided. Events caused by that manager's
+        commits are not sent to it: nothing comes back to overrule it.
+      </description>
+      <arg name="serial" type="uint"/>
+    </event>
+
+    <event name="settled">
+      <description summary="an arrangement is fully drawn">
+        Every shown node it resized has a frame drawn for it, or 100 ms
+        have passed. A presenter may hold the old arrangement until this
+        (no half-drawn frame is ever seen) or move at once and fit old
+        pixels into new rectangles. The choice is the presenter's.
+      </description>
+      <arg name="serial" type="uint"/>
+    </event>
+
+    <event name="buffer">
+      <description summary="memory frames will arrive in">
+        For the buffer encoding. Applications cycle two or three buffers;
+        each is described once and named by frame_buffer after.
+      </description>
+      <arg name="buffer" type="new_id" interface="i4_buffer_v1"/>
+    </event>
+
+    <event name="damage">
+      <description summary="what the next frame of a node changes">
+        In the frame's pixels. Sent before the frame. None sent: all of it.
+      </description>
+      <arg name="node" type="uint"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+    </event>
+
+    <event name="frame">
+      <description summary="a node's new pixels, as bytes">
+        generation rises by one per frame of a node. serial is the
+        arrangement the application drew this for. input is the serial of
+        the last input from this connection's devices that the application
+        had been sent when it drew, 0 for none: the time from sending
+        input n to showing the first frame with input >= n is this head's
+        key-to-frame latency, measured on every keypress.
+
+        width and height are the frame's pixels; scale (120ths) is what it
+        was rendered at. bytes holds size bytes in the named encoding.
+
+        A frame may arrive before the node event that announces its node:
+        keep the newest and show it when the node arrives. A frame older
+        than one already shown is dropped.
+      </description>
+      <arg name="node" type="uint"/>
+      <arg name="generation" type="uint"/>
+      <arg name="serial" type="uint"/>
+      <arg name="input" type="uint"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+      <arg name="scale" type="uint"/>
+      <arg name="encoding" type="uint" enum="encoding"/>
+      <arg name="flags" type="uint" enum="flags"/>
+      <arg name="bytes" type="fd"/>
+      <arg name="size" type="uint"/>
+    </event>
+
+    <event name="frame_buffer">
+      <description summary="a node's new pixels, in place">
+        As frame, for the buffer encoding: the pixels are in buffer, now.
+        Answer released when no longer reading them.
+      </description>
+      <arg name="node" type="uint"/>
+      <arg name="generation" type="uint"/>
+      <arg name="serial" type="uint"/>
+      <arg name="input" type="uint"/>
+      <arg name="scale" type="uint"/>
+      <arg name="flags" type="uint" enum="flags"/>
+      <arg name="buffer" type="object" interface="i4_buffer_v1"/>
+    </event>
+  </interface>
+
+  <interface name="i4_buffer_v1" version="1">
+    <description summary="an application's buffer, shared in place">
+      Described once by shm, or by dmabuf and its planes, then done. Import
+      it once and keep the import: it will be named again.
+    </description>
+
+    <enum name="shm_format">
+      <entry name="argb8888" value="0" summary="32-bit little-endian B,G,R,A; premultiplied"/>
+      <entry name="xrgb8888" value="1" summary="as argb8888; the fourth byte is padding"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="forget this buffer">
+        After gone, or at any time: the server then describes it again if
+        it is used again.
+      </description>
+    </request>
+
+    <event name="shm">
+      <description summary="CPU memory">
+        Map fd; the pixels start at offset, stride bytes a row.
+      </description>
+      <arg name="fd" type="fd"/>
+      <arg name="offset" type="int"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+      <arg name="stride" type="int"/>
+      <arg name="format" type="uint" enum="shm_format"/>
+    </event>
+
+    <event name="dmabuf">
+      <description summary="GPU memory">
+        One of the layouts the output named with format. plane follows,
+        once per plane.
+      </description>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+      <arg name="fourcc" type="uint"/>
+      <arg name="modifier_hi" type="uint"/>
+      <arg name="modifier_lo" type="uint"/>
+    </event>
+
+    <event name="plane">
+      <arg name="fd" type="fd"/>
+      <arg name="index" type="uint"/>
+      <arg name="offset" type="uint"/>
+      <arg name="stride" type="uint"/>
+    </event>
+
+    <event name="done">
+      <description summary="the description is complete"/>
+    </event>
+
+    <event name="gone">
+      <description summary="the application destroyed it">
+        It will not be named again. Free the import and destroy this.
+      </description>
+    </event>
+  </interface>
+</protocol>

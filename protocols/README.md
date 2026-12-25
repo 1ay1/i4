@@ -30,12 +30,14 @@ the rest all vendor the protocol files they need.
 These are interface definitions, not code. Each file carries its own
 copyright header (MIT or similar); nothing here is relicensed.
 
+`i4/` is not vendored: it is i4's own link protocol (window manager,
+presenter, input, control). See `i4/README.md`.
+
 ## Updating
 
-    tools/vendor_protocols.sh
-
-Re-fetches all three upstreams and reports what changed. The commits these
-were taken from:
+By hand: copy the XML from a newer commit of the upstream over the files
+here, rebuild (every binding is regenerated), and record the commit below.
+The commits these were taken from:
 
     wlr-protocols          bf4fc79abc359eea5a0edec0ac6d4a2b2955f82a  2026-03-09
     hyprland-protocols     cc9a8fd253bdc00f48a967ecf4828211ef08751f  2026-09-15
