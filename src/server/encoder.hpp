@@ -12,8 +12,10 @@
 // lost its place gets a keyframe; everything else is a delta (a cursor
 // blink in a terminal is a few hundred bytes).
 //
-// Everything is loaded at run time (EGL, GLES, libcuda through FFmpeg); on
-// a machine without NVENC, available() is false and remote heads get tiles.
+// Everything it needs (EGL, GLES, CUDA, FFmpeg: a hundred libraries) is in a
+// module of its own, i4-encoder.so beside i4d (encoder.cpp), which is opened
+// only for a session a head can reach over a network. On a machine without
+// NVENC, available() is false and remote heads get tiles.
 
 #include <array>
 #include <cstdint>
@@ -40,22 +42,21 @@ struct DmabufFrame {
 
 class Encoder {
 public:
-    Encoder();
-    ~Encoder();
+    /// Opening it is most of a second and 200 MB of driver, so a session no
+    /// head can reach over a network passes false: never available.
+    explicit Encoder(bool wanted);
     Encoder(const Encoder&) = delete;
     Encoder& operator=(const Encoder&) = delete;
 
-    [[nodiscard]] bool available() const;
-    /// Why not, when it is not (for the log).
-    [[nodiscard]] const std::string& why() const;
+    [[nodiscard]] bool available() const { return gpu_ && gpu_->available(); }
     /// The client buffer layouts this GPU can import (for linux-dmabuf).
     [[nodiscard]] std::vector<link::up::Format> formats() const;
 
-    class Stream;
-    struct StreamFree {
-        void operator()(Stream* s) const;
+    /// What the encoder keeps for one (head, window).
+    struct Stream {
+        virtual ~Stream() = default;
     };
-    using StreamPtr = std::unique_ptr<Stream, StreamFree>;
+    using StreamPtr = std::unique_ptr<Stream>;
     /// A new stream (its first frame is a keyframe).
     [[nodiscard]] StreamPtr stream();
     /// One frame of `s`; nullopt if it could not be imported or encoded.
@@ -89,9 +90,26 @@ public:
     [[nodiscard]] std::optional<std::vector<std::byte>> read(const DmabufFrame& f,
                                                             const std::vector<std::array<int, 4>>& rects);
 
+    /// The same, as the module does it. Only called while available().
+    struct Gpu {
+        virtual ~Gpu() = default;
+        [[nodiscard]] virtual bool available() const = 0;
+        [[nodiscard]] virtual const std::string& why() const = 0;
+        [[nodiscard]] virtual std::vector<link::up::Format> formats() const = 0;
+        [[nodiscard]] virtual StreamPtr stream() = 0;
+        [[nodiscard]] virtual std::optional<link::down::Video> encode(Stream& s, const DmabufFrame& f, bool keyframe) = 0;
+        [[nodiscard]] virtual std::optional<Changes> changes(Stream& s, const DmabufFrame& f) = 0;
+        virtual void forget(std::uint64_t buffer) = 0;
+        virtual void refresh(Stream& s) = 0;
+        [[nodiscard]] virtual std::optional<std::vector<std::byte>> read(const DmabufFrame& f,
+                                                                         const std::vector<std::array<int, 4>>& rects) = 0;
+    };
+
 private:
-    struct Impl;
-    std::unique_ptr<Impl> p_;
+    std::unique_ptr<Gpu> gpu_;
 };
 
 }  // namespace i4::server
+
+/// What i4-encoder.so exports.
+extern "C" i4::server::Encoder::Gpu* i4_encoder();

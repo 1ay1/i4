@@ -9,6 +9,7 @@
 
 #include <poll.h>
 #include <sys/socket.h>
+#include <unistd.h>
 
 #include "transport/channel.hpp"
 #include "transport/datagram.hpp"
@@ -170,4 +171,59 @@ TEST(a_small_packet_on_a_local_link_costs_a_small_packet) {
     std::printf("  2000 packets sent and received in %.1f ms of CPU\n", ms);
     CHECK(got == 2000u);
     CHECK(ms < 60);  // about 5 here; clearing 4 MB each time is several hundred
+}
+
+TEST(posted_packets_wait_for_the_flush_and_keep_their_order_and_their_fds) {
+    auto p = Channel::pair();
+    CHECK(p.has_value());
+    if (!p) return;
+    int ends[2] = {-1, -1};
+    CHECK(::pipe(ends) == 0);
+    Fd write_end{ends[1]};
+    // Lent, not given: held open by `keep` until sent, whoever else lets go.
+    auto keep = std::make_shared<const Fd>(ends[0]);
+    const std::weak_ptr<const Fd> held = keep;
+    const int lent = keep->get();
+    constexpr int kCount = 20;  // more than one system call moves
+    for (int i = 0; i < kCount; ++i)
+        CHECK(p->first.post(bytes(std::to_string(i)), std::span{&lent, i == 11 ? 1u : 0u}, i == 11 ? keep : nullptr).has_value());
+    keep.reset();
+    CHECK(!held.expired());
+    auto none = p->second.receive();
+    CHECK(none && none->empty());
+
+    CHECK(p->first.flush().has_value());
+    CHECK(!p->first.wants_write());
+    CHECK(held.expired());
+    auto got = p->second.receive();
+    CHECK(got && got->size() == kCount);
+    if (!got || got->size() != kCount) return;
+    for (int i = 0; i < kCount; ++i) {
+        const auto& packet = (*got)[static_cast<std::size_t>(i)];
+        CHECK(packet.bytes == bytes(std::to_string(i)));
+        CHECK(packet.fds.size() == (i == 11 ? 1u : 0u));
+    }
+    char c = 0;
+    CHECK(::write(write_end.get(), "x", 1) == 1 && ::read((*got)[11].fds.front().get(), &c, 1) == 1 && c == 'x');
+}
+
+TEST(a_full_socket_keeps_what_did_not_fit_in_order) {
+    auto p = Channel::pair();
+    CHECK(p.has_value());
+    if (!p) return;
+    const std::string filler(8000, '.');
+    int sent = 0;
+    while (sent < 5000 && !p->first.wants_write()) CHECK(p->first.send(bytes(std::to_string(sent++) + filler)).has_value());
+    CHECK(p->first.wants_write());
+    for (int i = 0; i < 10; ++i) CHECK(p->first.post(bytes(std::to_string(sent++) + filler), {}, nullptr).has_value());
+    int next = 0;
+    for (int turn = 0; turn < 5000 && next < sent; ++turn) {
+        auto got = p->second.receive();
+        CHECK(got.has_value());
+        if (!got) return;
+        for (const auto& packet : *got) CHECK(packet.bytes == bytes(std::to_string(next++) + filler));
+        CHECK(p->first.flush().has_value());
+    }
+    CHECK(next == sent);
+    CHECK(!p->first.wants_write());
 }

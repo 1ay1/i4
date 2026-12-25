@@ -1,4 +1,5 @@
 // src/server/encoder.cpp — dmabuf -> EGLImage -> GL planes -> CUDA -> NVENC.
+// i4-encoder.so: encoder.hpp says when it is loaded.
 #include "encoder.hpp"
 
 #include <algorithm>
@@ -151,13 +152,10 @@ void main() {
 }
 )";
 
-}  // namespace
-
 // -- a stream: one NVENC session ------------------------------------------------------
 
-class Encoder::Stream {
-public:
-    ~Stream() {
+struct Stream final : Encoder::Stream {
+    ~Stream() override {
         avcodec_free_context(&ctx);
         av_buffer_unref(&frames);
         av_frame_free(&frame);
@@ -178,7 +176,7 @@ public:
     std::int64_t pts = 0;
 };
 
-struct Encoder::Impl {
+struct Impl {
     std::string why;
     Cuda cu;
     AVBufferRef* device = nullptr;
@@ -710,33 +708,38 @@ struct Encoder::Impl {
     }
 };
 
-Encoder::Encoder() : p_(std::make_unique<Impl>()) {
-    if (!p_->ok) std::fprintf(stderr, "i4d: GPU video encoding off: %s\n", p_->why.c_str());
-}
-Encoder::~Encoder() = default;
-bool Encoder::available() const { return p_->ok; }
-const std::string& Encoder::why() const { return p_->why; }
-std::vector<link::up::Format> Encoder::formats() const { return p_->formats(); }
-Encoder::StreamPtr Encoder::stream() { return StreamPtr{new Stream}; }
-void Encoder::StreamFree::operator()(Stream* s) const { delete s; }
-std::optional<link::down::Video> Encoder::encode(Stream& s, const DmabufFrame& f, bool keyframe) {
-    return p_->encode(s, f, keyframe);
-}
-std::optional<Encoder::Changes> Encoder::changes(Stream& s, const DmabufFrame& f) { return p_->changes(s, f); }
-std::optional<std::vector<std::byte>> Encoder::read(const DmabufFrame& f, const std::vector<std::array<int, 4>>& rects) {
-    return p_->read(f, rects);
-}
-void Encoder::refresh(Stream& s) {
-    s.force_key = true;
-    s.forget_prev = true;
-}
-void Encoder::forget(std::uint64_t buffer) {
-    if (!p_->ok) return;
-    auto it = std::ranges::find(p_->imports, buffer, &Impl::Import::buffer);
-    if (it == p_->imports.end()) return;
-    eglMakeCurrent(p_->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, p_->egl);
-    p_->drop(*it);
-    p_->imports.erase(it);
-}
+/// Impl, as i4d calls it. Every stream it is handed is one it made.
+struct Module final : Encoder::Gpu {
+    Impl gpu;
+    static Stream& mine(Encoder::Stream& s) { return static_cast<Stream&>(s); }
 
+    bool available() const override { return gpu.ok; }
+    const std::string& why() const override { return gpu.why; }
+    std::vector<link::up::Format> formats() const override { return gpu.formats(); }
+    Encoder::StreamPtr stream() override { return std::make_unique<Stream>(); }
+    std::optional<link::down::Video> encode(Encoder::Stream& s, const DmabufFrame& f, bool keyframe) override {
+        return gpu.encode(mine(s), f, keyframe);
+    }
+    std::optional<Encoder::Changes> changes(Encoder::Stream& s, const DmabufFrame& f) override {
+        return gpu.changes(mine(s), f);
+    }
+    std::optional<std::vector<std::byte>> read(const DmabufFrame& f, const std::vector<std::array<int, 4>>& rects) override {
+        return gpu.read(f, rects);
+    }
+    void refresh(Encoder::Stream& s) override {
+        mine(s).force_key = true;
+        mine(s).forget_prev = true;
+    }
+    void forget(std::uint64_t buffer) override {
+        auto it = std::ranges::find(gpu.imports, buffer, &Impl::Import::buffer);
+        if (it == gpu.imports.end()) return;
+        eglMakeCurrent(gpu.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, gpu.egl);
+        gpu.drop(*it);
+        gpu.imports.erase(it);
+    }
+};
+
+}  // namespace
 }  // namespace i4::server
+
+i4::server::Encoder::Gpu* i4_encoder() { return new i4::server::Module; }

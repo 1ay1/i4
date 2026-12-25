@@ -221,7 +221,10 @@ public:
         std::string app_log = "/dev/null";
         /// Heads across a network connect here (tcp:HOST:PORT), if given.
         std::string remote;
-        /// The pairing key every remote head must have (transport::Key).
+        /// Peers across a network connect here (tcp:HOST:PORT), if given:
+        /// protocols/i4 in the lanes its README lays out.
+        std::string peers_remote;
+        /// The pairing key every remote head and peer must have (transport::Key).
         transport::Key remote_key{};
     };
 
@@ -420,6 +423,9 @@ private:
         /// Application buffers described to it (the buffer encoding), each
         /// by its i4_buffer_v1.
         std::map<Key, id_t> buffers;
+        /// Windows with a frame it was not sent, its link being full: each
+        /// one's newest goes once there is room.
+        std::set<wm::WindowId> behind;
     };
     std::map<Key, Output> presenters_;
     std::uint32_t next_output_ = 1;
@@ -438,6 +444,11 @@ private:
     /// all older than the oldest it holds in place.
     void free_frames(Output& o, wm::WindowId window, Output::Told& told);
     void drop_output(const Key& output);
+    /// After peers were written to, or could be again: send what waited for
+    /// room, and watch for room exactly while something waits.
+    void settle_peers();
+    void accept_peer();
+    std::set<std::uint64_t> peers_writing_;  // keys watched for room
     std::map<std::uint64_t, Registration> peer_regs_;
     /// Every bound i4_control_v1, and those that asked for the app list.
     std::vector<Key> controls_, app_watchers_;
@@ -511,6 +522,8 @@ private:
     std::optional<Registration> listener_reg_;
     transport::Fd remote_listener_;
     std::optional<Registration> remote_listener_reg_;
+    transport::Fd peers_listener_;
+    std::optional<Registration> peers_listener_reg_;
     /// Frames to remote heads, by datagram (the same port as --remote, UDP).
     std::optional<transport::DatagramSocket> udp_;
     std::optional<Registration> udp_reg_;

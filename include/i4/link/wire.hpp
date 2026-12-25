@@ -221,6 +221,8 @@ inline constexpr std::uint64_t fingerprint = detail::shape<T>();
 
 class Writer {
 public:
+    /// Room for a key or a frame's description from the start.
+    Writer() { out_.reserve(96); }
     void varint(std::uint64_t v) {
         while (v >= 0x80) {
             out_.push_back(static_cast<std::byte>((v & 0x7f) | 0x80));
@@ -230,7 +232,8 @@ public:
     }
     void bytes(std::string_view s) {
         varint(s.size());
-        for (char c : s) out_.push_back(static_cast<std::byte>(c));
+        const auto b = std::as_bytes(std::span{s});
+        out_.insert(out_.end(), b.begin(), b.end());
     }
     [[nodiscard]] std::vector<std::byte> take() && { return std::move(out_); }
     [[nodiscard]] std::span<const std::byte> view() const { return out_; }

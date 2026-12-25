@@ -92,6 +92,11 @@ if(TARGET i4-conform)
     # And as a presenter taking raw frames: i4_presenter_v1 as its XML says.
     add_test(NAME conform_presenter COMMAND i4-conform --presenter --i4d $<TARGET_FILE:i4d>)
     set_tests_properties(conform_presenter PROPERTIES TIMEOUT 60)
+    # Both again over the sealed network link, where descriptors cannot travel.
+    foreach(role input presenter)
+        add_test(NAME conform_${role}_across COMMAND i4-conform --${role} --across --i4d $<TARGET_FILE:i4d>)
+        set_tests_properties(conform_${role}_across PROPERTIES TIMEOUT 60)
+    endforeach()
 endif()
 
 add_subdirectory(wl)

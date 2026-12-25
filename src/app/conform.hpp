@@ -7,20 +7,28 @@
 //   conform_control.cpp  a control peer: i4_control_v1, request by request
 //   conform_input.cpp  an input peer and an app: i4_input_v1, edge by edge
 //   conform_presenter.cpp  a presenter and an app: i4_presenter_v1, pixel by pixel
+//   conform_race.cpp   the same work asked of i4d and of a headless sway
 //   conform.cpp        runs them against a real i4d and judges the numbers
 //
 // Each is one small translation unit with no jaal program and no mayag, so
 // the tool builds in seconds and runs where there is no display.
 
+#include <sys/types.h>
+
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "../transport/channel.hpp"
+
+namespace i4::wl {
+class Connection;
+}
 
 namespace i4::conform {
 
@@ -103,6 +111,19 @@ struct Typing {
 /// a head, type, and time every answer.
 [[nodiscard]] Measured measure(const std::string& link, const transport::Key* key, const Typing& typing);
 
+// -- reaching the peers' socket ----------------------------------------------------
+
+/// Where a session's peers connect.
+struct Peers {
+    std::string address;                  // i4-peers.<display>, or tcp:HOST:PORT
+    const transport::Key* key = nullptr;  // with tcp:, the pairing key
+    [[nodiscard]] bool across() const { return key != nullptr; }
+};
+
+/// A Wayland connection to it, on the socket or in lanes over the network
+/// (protocols/i4/README.md, "Across a network"). null: said why.
+[[nodiscard]] std::unique_ptr<wl::Connection> dial(const Peers& peers);
+
 // -- the control peer ------------------------------------------------------------
 
 /// Speak i4_control_v1 to the session whose applications connect to
@@ -114,18 +135,27 @@ struct Typing {
 
 // -- the input peer --------------------------------------------------------------
 
-/// Be an application on `display` and an input peer on i4-peers.<display>
+/// Be an application on `display` and an input peer of its session at `peers`
 /// (i4_input_v1), and check that what the peer types and points is what
 /// the application is told, as protocols/i4/i4-input-v1.xml says. The
 /// session must have no other window. 0: all as specified.
-[[nodiscard]] int input(const std::string& display);
+[[nodiscard]] int input(const std::string& display, const Peers& peers);
 
 // -- the presenter ---------------------------------------------------------------
 
 /// Be an application on `display` and a presenter (with an input device)
-/// on i4-peers.<display>: an output that takes raw frames, as
+/// at `peers`: an output that takes raw frames, as
 /// protocols/i4/i4-presenter-v1.xml says. The session must have no other
 /// window and no head. 0: all as specified.
-[[nodiscard]] int presenter(const std::string& display);
+[[nodiscard]] int presenter(const std::string& display, const Peers& peers);
+
+// -- the race ----------------------------------------------------------------------
+
+/// The same work, `times` over with `windows` windows open, asked of this i4d
+/// (process `i4d`, heads at `link`) and of a headless sway started in `dir`,
+/// in turns. Prints both. 0: i4d's median was the lower in all of it; with
+/// no sway installed i4d runs alone.
+[[nodiscard]] int race(const std::string& display, const Peers& peers, pid_t i4d, const std::string& link, const std::string& dir,
+                       int times, int windows);
 
 }  // namespace i4::conform

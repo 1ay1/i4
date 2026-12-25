@@ -10,6 +10,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -604,12 +605,88 @@ static void test_a_server_made_object_gets_its_own_descriptors() {
     for (int fd : {first[0], first[1], second[0], second[1]}) ::close(fd);
 }
 
+// ===========================================================================
+// A stream has no message boundaries: a read may end inside a message, or
+// inside a word of one, and nothing of it may be lost.
+// ===========================================================================
+static void test_a_request_may_arrive_in_any_pieces() {
+    std::printf("a request may arrive a few bytes at a time\n");
+
+    srv::Display display;
+    const std::string sock = unique_socket("pieces");
+    CHECK(display.add_socket(sock));
+    srv::test::Drive drive{display};
+    std::vector<std::uint32_t> heard;
+    display.on_client_created([&](srv::Client& c) {
+        c.add_object(
+            1, [&](std::uint32_t, wire::Decoder& d) { heard.push_back(d.get_u32()); }, {}, 1);
+    });
+    const int fd = raw_connect(sock);
+    CHECK(fd >= 0);
+    drive.step(100);
+
+    std::vector<std::uint32_t> reqs;
+    for (std::uint32_t i = 0; i < 20; ++i) reqs.insert(reqs.end(), {1u, 12u << 16, 0x01020300u + i});
+    const auto* raw = reinterpret_cast<const char*>(reqs.data());
+    const std::size_t total = reqs.size() * 4;
+    for (std::size_t at = 0, n = 1; at < total; at += n, n = n % 7 + 1) {
+        n = std::min(n, total - at);
+        CHECK(::send(fd, raw + at, n, 0) == static_cast<ssize_t>(n));
+        drive.step(100);
+    }
+    CHECK(heard.size() == 20);
+    for (std::uint32_t i = 0; i < heard.size(); ++i) CHECK(heard[i] == 0x01020300u + i);
+    if (fd >= 0) ::close(fd);
+}
+
+// ===========================================================================
+// Objects are found by id wherever the id lies, and the handler being run
+// survives its own object's removal.
+// ===========================================================================
+static void test_objects_are_found_wherever_their_ids_lie() {
+    std::printf("objects are found wherever their ids lie\n");
+
+    srv::Display display;
+    const std::string sock = unique_socket("ids");
+    CHECK(display.add_socket(sock));
+    srv::test::Drive drive{display};
+    const int fd = raw_connect(sock);
+    CHECK(fd >= 0);
+    drive.step(100);
+    CHECK(display.clients().size() == 1);
+    auto& c = *display.clients()[0];
+
+    int ran = 0;
+    const std::string captured(100, 'x');
+    for (wire::id_t id : {2u, 3u, 50u, 1000000u, 0xff000000u, 0xfffffffeu})
+        c.add_object(
+            id,
+            [&c, &ran, captured, id](std::uint32_t, wire::Decoder&) {
+                c.remove_object(id);
+                if (captured == std::string(100, 'x')) ++ran;
+            },
+            {}, id % 7 + 1);
+    CHECK(!c.has_object(4) && !c.has_object(999999u) && !c.has_object(0xff000001u));
+    CHECK(c.version_of(1000000u) == 1000000u % 7 + 1 && c.version_of(4) == 0);
+    for (std::uint32_t id : {2u, 1000000u, 0xff000000u}) {
+        const std::uint32_t req[2] = {id, 8u << 16};
+        CHECK(::send(fd, req, sizeof(req), 0) == sizeof(req));
+        drive.step(100);
+        CHECK(!c.has_object(id));
+    }
+    CHECK(ran == 3);
+    CHECK(c.has_object(3) && c.has_object(50) && c.has_object(0xfffffffeu));
+    if (fd >= 0) ::close(fd);
+}
+
 int main() {
     std::printf("i4::wl server conformance\n\n");
     test_client_created_hook();
     test_client_destroy_hook();
     test_destroy_clients();
     test_global_remove_is_announced();
+    test_a_request_may_arrive_in_any_pieces();
+    test_objects_are_found_wherever_their_ids_lie();
     test_client_credentials();
     test_runtime_drives_the_display();
     test_disconnect_is_torn_down_in_the_same_ready();

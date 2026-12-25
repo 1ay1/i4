@@ -219,12 +219,9 @@ std::optional<link::down::Encoded> encode(Canvas& shadow, const Source& s, std::
     shadow.rows = std::move(now);
     e.raw_size = static_cast<std::uint32_t>(raw.size());
     if (!raw.empty()) {
-        // One context per thread, reused: no allocation per frame.
-        thread_local ZSTD_CCtx* cctx = ZSTD_createCCtx();
-        e.data.resize(ZSTD_compressBound(raw.size()));
-        const auto n = ZSTD_compressCCtx(cctx, e.data.data(), e.data.size(), raw.data(), raw.size(), level);
-        if (ZSTD_isError(n)) return std::nullopt;
-        e.data.resize(n);
+        auto data = squeeze(raw, level);
+        if (!data) return std::nullopt;
+        e.data = std::move(*data);
     }
     return e;
 }
@@ -244,12 +241,8 @@ std::optional<std::vector<std::byte>> unpack(std::int32_t width, std::int32_t he
     }
     if (want != e.raw_size) return std::nullopt;
     if (e.keyframe && e.tiles.size() != g.count()) return std::nullopt;
-    std::vector<std::byte> raw(e.raw_size);
-    if (e.raw_size != 0) {
-        const auto n = ZSTD_decompress(raw.data(), raw.size(), e.data.data(), e.data.size());
-        if (ZSTD_isError(n) || n != raw.size()) return std::nullopt;
-    }
-    return raw;
+    if (e.raw_size == 0) return std::vector<std::byte>{};
+    return unsqueeze(std::as_bytes(std::span{e.data}), e.raw_size);
 }
 
 /// Little-endian premultiplied ARGB words -> straight RGBA bytes.
@@ -399,13 +392,28 @@ std::optional<link::down::Encoded> pack(const Runs& r, std::span<const std::byte
     }
     e.raw_size = static_cast<std::uint32_t>(raw.size());
     if (!raw.empty()) {
-        thread_local ZSTD_CCtx* cctx = ZSTD_createCCtx();
-        e.data.resize(ZSTD_compressBound(raw.size()));
-        const auto n = ZSTD_compressCCtx(cctx, e.data.data(), e.data.size(), raw.data(), raw.size(), level);
-        if (ZSTD_isError(n)) return std::nullopt;
-        e.data.resize(n);
+        auto data = squeeze(raw, level);
+        if (!data) return std::nullopt;
+        e.data = std::move(*data);
     }
     return e;
+}
+
+std::optional<std::string> squeeze(std::span<const std::byte> raw, int level) {
+    // One context per thread, reused: no allocation per frame.
+    thread_local ZSTD_CCtx* cctx = ZSTD_createCCtx();
+    std::string out(ZSTD_compressBound(raw.size()), '\0');
+    const auto n = ZSTD_compressCCtx(cctx, out.data(), out.size(), raw.data(), raw.size(), level);
+    if (ZSTD_isError(n)) return std::nullopt;
+    out.resize(n);
+    return out;
+}
+
+std::optional<std::vector<std::byte>> unsqueeze(std::span<const std::byte> bytes, std::size_t size) {
+    std::vector<std::byte> out(size);
+    const auto n = ZSTD_decompress(out.data(), out.size(), bytes.data(), bytes.size());
+    if (ZSTD_isError(n) || n != size) return std::nullopt;
+    return out;
 }
 
 // -- as bytes (protocols/i4/README.md, "Frame encodings": tiles) ------------------

@@ -25,6 +25,7 @@ namespace {
 constexpr std::uint64_t kListener = 1;
 constexpr std::uint64_t kRemoteListener = 2;
 constexpr std::uint64_t kUdp = 3;
+constexpr std::uint64_t kPeersListener = 4;
 constexpr std::uint64_t kHeadBase = 1u << 16;     // + head id
 constexpr std::uint64_t kLaunchBase = 1u << 20;   // + launch id
 constexpr std::uint64_t kWaylandBase = 1u << 24;  // + i4::wl's key
@@ -33,7 +34,7 @@ constexpr std::uint64_t kPeersBase = 1ull << 40;  // + i4::wl's key, on the peer
 }  // namespace
 
 Host::Host(Options options, transport::Fd link_listener)
-    : options_(std::move(options)), listener_(std::move(link_listener)) {
+    : options_(std::move(options)), listener_(std::move(link_listener)), encoder_(!options_.remote.empty()) {
     if (auto k = Keymap::compile(options_.keyboard_layout))
         keymap_.emplace(std::move(*k));
     else
@@ -57,6 +58,14 @@ Host::Host(Options options, transport::Fd link_listener)
         else
             std::fprintf(stderr, "i4d: no UDP on %s: frames go over TCP\n", options_.remote.c_str());
     }
+    if (!options_.peers_remote.empty()) {
+        // Never a path: a socket that passes descriptors is the peers' own.
+        if (auto l = transport::Channel::is_tcp(options_.peers_remote) ? transport::Channel::listen(options_.peers_remote)
+                                                                       : std::unexpected(transport::ChannelError::io))
+            peers_listener_ = std::move(*l);
+        else
+            std::fprintf(stderr, "i4d: cannot listen on %s\n", options_.peers_remote.c_str());
+    }
     display_.on_client_created([this](srv::Client& c) { greet(display_, c, &Host::forget); });
     publish_globals();
     peers_.on_client_created([this](srv::Client& c) { greet(peers_, c, &Host::forget_peer); });
@@ -78,12 +87,18 @@ void Host::start() {
     peers_.on_watch([this](srv::Display::Watch w) {
         if (auto r = watch_(w.fd, jaal::interest::read, kPeersBase + w.key)) peer_regs_.emplace(w.key, std::move(*r));
     });
-    peers_.on_unwatch([this](std::uint64_t key) { peer_regs_.erase(key); });
+    peers_.on_unwatch([this](std::uint64_t key) {
+        peer_regs_.erase(key);
+        peers_writing_.erase(key);
+    });
     if (listener_)
         if (auto r = watch_(listener_.get(), jaal::interest::read, kListener)) listener_reg_.emplace(std::move(*r));
     if (remote_listener_)
         if (auto r = watch_(remote_listener_.get(), jaal::interest::read, kRemoteListener))
             remote_listener_reg_.emplace(std::move(*r));
+    if (peers_listener_)
+        if (auto r = watch_(peers_listener_.get(), jaal::interest::read, kPeersListener))
+            peers_listener_reg_.emplace(std::move(*r));
     if (udp_)
         if (auto r = watch_(udp_->fd(), jaal::interest::read, kUdp)) udp_reg_.emplace(std::move(*r));
     // The output is the first thing the session hears, like any other event.
@@ -96,6 +111,7 @@ void Host::release() {
     peer_regs_.clear();
     listener_reg_.reset();
     remote_listener_reg_.reset();
+    peers_listener_reg_.reset();
     udp_reg_.reset();
     // Launched apps outlive the session's loop (they are the user's), but
     // their exit watches do not.
@@ -109,10 +125,12 @@ void Host::ready(const jaal::readiness& r) {
         auto what = srv::Ready::readable;
         if (r.hangup) what = what | srv::Ready::hangup;
         if (r.error) what = what | srv::Ready::error;
-        if (r.token >= kPeersBase)
+        if (r.token >= kPeersBase) {
             peers_.ready(r.token - kPeersBase, what);
-        else
+            settle_peers();
+        } else {
             display_.ready(r.token - kWaylandBase, what);
+        }
     } else if (r.token >= kLaunchBase) {
         reap(LaunchId{static_cast<std::uint32_t>(r.token - kLaunchBase)});
     } else if (r.token >= kHeadBase) {
@@ -139,18 +157,25 @@ void Host::ready(const jaal::readiness& r) {
         accept_head(remote_listener_, &options_.remote_key);
     } else if (r.token == kUdp) {
         read_udp();
+    } else if (r.token == kPeersListener) {
+        accept_peer();
     }
 }
 
 void Host::flush() {
     display_.flush_clients();
     peers_.flush_clients();
+    settle_peers();
     // Clients have now been sent everything applied so far.
     for (auto& [id, h] : heads_) h.input_flushed = h.next_input - 1;
     for (auto& [device, d] : devices_) d.flushed = d.serial.value_or(0);
     std::vector<HeadId> ids;
     for (const auto& [id, h] : heads_) ids.push_back(id);
     for (auto id : ids) {
+        // Everything this turn had for a head on this machine, in one go.
+        // What fails or does not fit is found again when its fd says so.
+        if (auto it = heads_.find(id); it != heads_.end() && !it->second.writing && it->second.channel.wants_write())
+            (void)it->second.channel.flush();
         // A remote head that skipped frames while the network was backed
         // up gets each window's NEWEST frame once it has drained.
         if (auto it = heads_.find(id); it != heads_.end() && !it->second.behind.empty() &&
@@ -265,8 +290,12 @@ void Host::rewatch(HeadId id) {
 void Host::handle(const fx::Send& e) {
     const auto bytes = link::encode(e.message);
     std::vector<HeadId> dead;
-    for (auto id : e.to)
-        if (auto it = heads_.find(id); it != heads_.end() && !it->second.channel.send(bytes)) dead.push_back(id);
+    for (auto id : e.to) {
+        auto it = heads_.find(id);
+        if (it == heads_.end()) continue;
+        auto& ch = it->second.channel;
+        if (!(ch.remote() ? ch.send(bytes) : ch.post(bytes, {}, nullptr))) dead.push_back(id);
+    }
     for (auto id : dead) drop_head(id);
 }
 
@@ -291,26 +320,29 @@ void Host::handle(const fx::Share& e) {
     // Zero copy either way: the client's own memory goes to the head (shm:
     // the pool; dmabuf: each plane), with where in it this frame is.
     // Nothing here maps or reads it, and it is finished (explicit sync's
-    // acquire point has signalled before a buffer becomes content).
-    const auto dup = [](int fd) { return transport::Fd{::fcntl(fd, F_DUPFD_CLOEXEC, 0)}; };
+    // acquire point has signalled before a buffer becomes content). The fds
+    // are the buffer's own, lent to the queue by the copy of it kept there.
+    const auto keep = std::make_shared<const AnyBuffer>(b->second);
     link::down::Content c{e.window, s->toplevel->generation, {}, link::down::ShmLayout{}};
-    std::vector<int> fds;
+    std::array<int, 4> fds{};  // a dmabuf has at most four planes
+    std::size_t fd_count = 0;
     const bool ok = match(
-        b->second,
+        *keep,
         [&](const ShmBuffer& buf) {
             using F = wl::proto::wl_shm::format;
             if (buf.format != F::argb8888 && buf.format != F::xrgb8888) return false;
             c.size = {buf.width, buf.height};
             c.layout = link::down::ShmLayout{buf.offset, buf.stride, buf.format == F::argb8888};
-            fds.push_back(buf.pool->fd.get());
+            fds[fd_count++] = buf.pool->fd.get();
             return true;
         },
         [&](const DmabufBuffer& buf) {
             c.size = {buf.width, buf.height};
             link::down::DmabufLayout d{buf.id, buf.fourcc, buf.modifier, {}};
+            if (buf.planes.size() > fds.size()) return false;
             for (const auto& p : buf.planes) {
                 d.planes.push_back({p.offset, p.stride});
-                fds.push_back(p.fd->get());
+                fds[fd_count++] = p.fd->get();
             }
             c.layout = std::move(d);
             return true;
@@ -329,10 +361,7 @@ void Host::handle(const fx::Share& e) {
             (void)share_remote(id, it->second, e.window);  // `it` is not used again
             continue;
         }
-        std::vector<transport::Fd> owned;
-        for (int fd : fds) owned.push_back(dup(fd));
-        if (std::ranges::any_of(owned, [](const auto& f) { return !f.valid(); })) continue;
-        (void)it->second.channel.send(bytes_for(id), std::move(owned));
+        (void)it->second.channel.post(bytes_for(id), std::span{fds}.first(fd_count), keep);
     }
 }
 

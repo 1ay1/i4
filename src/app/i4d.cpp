@@ -1,7 +1,7 @@
 // src/app/i4d.cpp — the session server: Session (the program) on Host (the shell).
 //
-//   i4d [--socket wayland-i4] [--peers NAME] [--link PATH] [--remote tcp:HOST:PORT [--key FILE]] [--output WxH]
-//       [--layout us]
+//   i4d [--socket wayland-i4] [--peers NAME] [--link PATH] [--remote tcp:HOST:PORT] [--peers-remote tcp:HOST:PORT]
+//       [--key FILE] [--output WxH] [--layout us]
 //
 // --peers names a second Wayland socket, which applications are never told
 // of: i4's own protocols (protocols/i4) are served there, to scripts,
@@ -15,20 +15,56 @@
 // and prints it; give it to each head (i4-head --key ...). A head without it
 // cannot read a frame, send a key, or even get past the handshake.
 //
+// --peers-remote is the same for i4's own protocols: what --peers serves on
+// this machine, served across a network (protocols/i4/README.md, "Across a
+// network"), sealed with the same key. Whoever has it may start programs here.
+//
 // Until heads report their outputs, the session's one output is given here.
 // Everything the session launches runs with WAYLAND_DISPLAY=<socket> and no
 // DISPLAY (see Host::handle(fx::Spawn)).
 
 #include <jaal/jaal.hpp>
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 
+#if defined(__linux__)
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #include <sys/stat.h>
 
 #include "../server/host.hpp"
 #include "../server/session.hpp"
+
+namespace {
+
+/// Whoever is typing waits for this loop, and it runs for microseconds at a
+/// time: ask for a short slice, which the scheduler starts sooner (Linux
+/// 6.12; an older one ignores it). Its share of a busy machine is the same,
+/// so nothing else pays. Measured against realtime priority with
+/// `i4-conform --race` beside a compile: keys as quick at the 99th
+/// percentile, and layouts and new windows nearly twice as quick at the
+/// median. Programs i4d starts, and its worker threads, do not inherit it.
+void run_soon() {
+#if defined(__linux__) && defined(SYS_sched_setattr)
+    // <sched.h> has this from glibc 2.41 on.
+    struct {
+        std::uint32_t size = 48, policy = 0;  // SCHED_OTHER
+        std::uint64_t flags = 0x01;           // SCHED_FLAG_RESET_ON_FORK
+        std::int32_t nice = 0;
+        std::uint32_t priority = 0;
+        std::uint64_t runtime = 100'000, deadline = 0, period = 0;  // the slice, in ns: the shortest there is
+    } attr;
+    attr.nice = ::getpriority(PRIO_PROCESS, 0);
+    (void)::syscall(SYS_sched_setattr, 0, &attr, 0);
+#endif
+}
+
+}  // namespace
 
 int main(int argc, char** argv) {
     using namespace i4;
@@ -37,7 +73,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "i4d: XDG_RUNTIME_DIR is not set\n");
         return 1;
     }
-    std::string socket = "wayland-i4", peers, link = std::string(runtime) + "/i4-link", layout = "us", remote,
+    std::string socket = "wayland-i4", peers, link = std::string(runtime) + "/i4-link", layout = "us", remote, peers_remote,
                 key_path = transport::default_key_path();
     int width = 1920, height = 1080;
     for (int i = 1; i + 1 < argc; ++i) {
@@ -46,6 +82,7 @@ int main(int argc, char** argv) {
         else if (a == "--peers") peers = argv[++i];
         else if (a == "--link") link = argv[++i];
         else if (a == "--remote") remote = argv[++i];
+        else if (a == "--peers-remote") peers_remote = argv[++i];
         else if (a == "--key") key_path = argv[++i];
         else if (a == "--layout") layout = argv[++i];
         else if (a == "--output") std::sscanf(argv[++i], "%dx%d", &width, &height);
@@ -53,7 +90,7 @@ int main(int argc, char** argv) {
     if (peers.empty()) peers = "i4-peers." + socket;
 
     transport::Key key{};
-    if (!remote.empty()) {
+    if (!remote.empty() || !peers_remote.empty()) {
         auto k = transport::load_key(key_path, true);
         if (!k) {
             std::fprintf(stderr, "i4d: cannot read or create the pairing key %s\n", key_path.c_str());
@@ -72,6 +109,7 @@ int main(int argc, char** argv) {
                        .wayland_display = socket,
                        .app_log = std::string(runtime) + "/i4-apps.log",
                        .remote = remote,
+                       .peers_remote = peers_remote,
                        .remote_key = key},
                       std::move(*listener));
     if (!host.display().add_socket(socket)) {
@@ -88,6 +126,9 @@ int main(int argc, char** argv) {
     if (!remote.empty())
         std::printf("     remote heads need the pairing key (%s):\n       i4-head --link tcp:THIS-HOST:PORT --key %s\n",
                     key_path.c_str(), transport::key_hex(key).c_str());
+    if (!peers_remote.empty())
+        std::printf("     peers across a network: %s, with the pairing key in %s\n", peers_remote.c_str(), key_path.c_str());
     std::fflush(stdout);
+    run_soon();
     return jaal::run<server::Session>(host);
 }

@@ -85,10 +85,14 @@ target_include_directories(i4_wl_core INTERFACE ${PROJECT_SOURCE_DIR}/include ${
 target_link_libraries(i4_wl_core INTERFACE jaal::jaal)
 add_library(i4::wl_core ALIAS i4_wl_core)
 
+# What both ends share where descriptors cannot travel.
+add_library(i4_wl_lanes STATIC src/wl/lanes.cpp)
+target_link_libraries(i4_wl_lanes PUBLIC i4_wl_core)
+
 add_library(i4_wl_client STATIC src/wl/connection.cpp)
-target_link_libraries(i4_wl_client PUBLIC i4_wl_core Threads::Threads)
+target_link_libraries(i4_wl_client PUBLIC i4_wl_core i4_wl_lanes Threads::Threads)
 add_library(i4::wl_client ALIAS i4_wl_client)
 
 add_library(i4_wl_server STATIC src/wl/server/display.cpp)
-target_link_libraries(i4_wl_server PUBLIC i4_wl_core Threads::Threads)
+target_link_libraries(i4_wl_server PUBLIC i4_wl_core i4_wl_lanes Threads::Threads)
 add_library(i4::wl_server ALIAS i4_wl_server)

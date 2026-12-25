@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "i4/link/protocol.hpp"
@@ -94,5 +95,10 @@ struct Runs {
 /// And back. nullopt: not those bytes (cut short, a tile size or a length
 /// out of range). What is returned is as safe to apply() as any update.
 [[nodiscard]] std::optional<link::down::Encoded> from_bytes(std::span<const std::byte> bytes, bool alpha, bool alone);
+
+/// `raw` as one zstd frame (nullopt: zstd would not), and back: exactly
+/// `size` bytes or nullopt.
+[[nodiscard]] std::optional<std::string> squeeze(std::span<const std::byte> raw, int level = 1);
+[[nodiscard]] std::optional<std::vector<std::byte>> unsqueeze(std::span<const std::byte> bytes, std::size_t size);
 
 }  // namespace i4::remote

@@ -88,7 +88,10 @@ std::string tree(const wm::State& s) {
     return line;
 }
 
-Cmd done(std::vector<Cmd> out) { return out.empty() ? Cmd::none() : Cmd::batch(std::move(out)); }
+Cmd done(std::vector<Cmd> out) {
+    if (out.empty()) return Cmd::none();
+    return out.size() == 1 ? std::move(out.front()) : Cmd::batch(std::move(out));
+}
 
 /// The newest generation of `w` that EVERY welcomed head has released: only
 /// those buffers are free, since any head may still be sampling the rest.

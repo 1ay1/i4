@@ -11,7 +11,7 @@ foreach(t test_algebra test_resources test_complete)
     add_test(NAME wl_${t} COMMAND wl_${t})
 endforeach()
 
-foreach(t test_roundtrip test_server)
+foreach(t test_roundtrip test_server test_lanes)
     add_executable(wl_${t} ${t}.cpp)
     target_link_libraries(wl_${t} PRIVATE i4::wl_client i4::wl_server)
     add_test(NAME wl_${t} COMMAND wl_${t})

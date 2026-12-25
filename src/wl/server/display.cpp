@@ -8,6 +8,7 @@
 
 #include <cerrno>
 #include <cstring>
+#include <utility>
 
 namespace i4::wl::server {
 
@@ -27,6 +28,9 @@ Client::Client(Display* display, int fd) : display_(display), fd_(fd) {
     // the program (on_watch) and hands readiness back through ready().
 }
 
+Client::Client(Display* display, std::unique_ptr<Carrier> carrier)
+    : display_(display), fd_(carrier->fd()), lanes_(std::make_unique<Lanes>(std::move(carrier))) {}
+
 Client::~Client() {
     // Tell the compositor before tearing anything down, so its handlers can
     // still read this client's state.
@@ -37,7 +41,7 @@ Client::~Client() {
     }
     for (auto& f : listeners) f(*this);
 
-    if (fd_ >= 0) ::close(fd_);
+    if (fd_ >= 0 && !lanes_) ::close(fd_);  // a carrier closes its own
     for (std::size_t i = in_fd_head_; i < in_fds_.size(); ++i)
         if (in_fds_[i] >= 0) ::close(in_fds_[i]);
     for (int fd : out_fds_)
@@ -67,25 +71,41 @@ Client::ScopedEvent::ScopedEvent(Client& c, wire::id_t target, std::uint32_t opc
     enc_.begin(target, opcode);
 }
 
-Client::ScopedEvent::~ScopedEvent() { enc_.end(); }
+Client::ScopedEvent::~ScopedEvent() {
+    enc_.end();
+    if (client_.lanes_)
+        client_.lanes_->ended(client_.out_, client_.out_fds_, enc_.header, [this](wire::id_t object) -> std::uint64_t {
+            std::lock_guard lock(client_.mutex_);
+            const auto* o = client_.objects_.find(object);
+            return o == nullptr ? 0 : o->born;
+        });
+}
 
 wire::id_t Client::ScopedEvent::allocate_id() { return client_.allocate_id(); }
 
 // --- objects ----------------------------------------------------------------
 void Client::add_object(wire::id_t id, RequestHandler h,
                         std::span<const std::size_t> fd_counts, std::uint32_t version) {
-    std::lock_guard lock(mutex_);
     Object o;
-    o.handler = std::move(h);
-    o.fd_counts.assign(fd_counts.begin(), fd_counts.end());
+    o.handler = std::make_shared<const RequestHandler>(std::move(h));
+    o.fd_counts = fd_counts;
     o.version = version;
-    objects_[id] = std::move(o);
+    if (lanes_) {
+        // Made by the request being handled, or by the event just sent.
+        if (id < kFirstServerId) o.born = lanes_->ahead;
+        else {
+            std::lock_guard out_lock(out_mutex_);
+            o.born = lanes_->offset(out_);
+        }
+    }
+    std::lock_guard lock(mutex_);
+    objects_.set(id, std::move(o));
 }
 
 std::uint32_t Client::version_of(wire::id_t id) const {
     std::lock_guard lock(mutex_);
-    auto it = objects_.find(id);
-    return it == objects_.end() ? 0 : it->second.version;
+    const auto* o = objects_.find(id);
+    return o == nullptr ? 0 : o->version;
 }
 
 void Client::remove_object(wire::id_t id) {
@@ -95,14 +115,7 @@ void Client::remove_object(wire::id_t id) {
 
 bool Client::has_object(wire::id_t id) const {
     std::lock_guard lock(mutex_);
-    return objects_.count(id) != 0;
-}
-
-std::size_t Client::fd_count_for(wire::id_t id, std::uint32_t opcode) const {
-    std::lock_guard lock(mutex_);
-    auto it = objects_.find(id);
-    if (it == objects_.end() || opcode >= it->second.fd_counts.size()) return 0;
-    return it->second.fd_counts[opcode];
+    return objects_.find(id) != nullptr;
 }
 
 // --- protocol errors --------------------------------------------------------
@@ -141,6 +154,7 @@ void Client::disconnect() { disconnecting_ = true; }
 // --- io ---------------------------------------------------------------------
 bool Client::flush() {
     std::lock_guard lock(out_mutex_);
+    if (lanes_) return lanes_->flush(out_);
     if (out_.empty() && out_fds_.empty()) return true;
     if (fd_ < 0) return false;
 
@@ -201,13 +215,14 @@ bool Client::read_some() {
         in_fd_head_ = 0;
     }
 
-    constexpr std::size_t kChunk = 1024;
-    const std::size_t old = in_.size();
-    in_.resize(old + kChunk);
+    // Read beside in_, then only what came is copied in: growing in_ first
+    // would clear a whole chunk for a 12-byte request.
+    thread_local std::array<std::byte, 16384> chunk;
+    std::memcpy(chunk.data(), in_part_.data(), in_part_size_);
 
     iovec iov{};
-    iov.iov_base = in_.data() + old;
-    iov.iov_len = kChunk * sizeof(wire::word);
+    iov.iov_base = chunk.data() + in_part_size_;
+    iov.iov_len = chunk.size() - in_part_size_;
 
     alignas(cmsghdr) char cbuf[CMSG_SPACE(sizeof(int) * kMaxFdsPerMessage)]{};
     msghdr msg{};
@@ -221,14 +236,9 @@ bool Client::read_some() {
         n = ::recvmsg(fd_, &msg, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
     } while (n < 0 && errno == EINTR);
 
-    if (n < 0) {
-        in_.resize(old);
-        return errno == EAGAIN;  // nothing pending is not an error
-    }
-    if (n == 0) {
-        in_.resize(old);
-        return false;  // client hung up
-    }
+    // Nothing pending is not an error; the client hanging up is.
+    if (n < 0) return errno == EAGAIN;
+    if (n == 0) return false;
 
     for (cmsghdr* cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
         if (cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS) continue;
@@ -237,7 +247,12 @@ bool Client::read_some() {
         in_fds_.insert(in_fds_.end(), fds, fds + count);
     }
 
-    in_.resize(old + static_cast<std::size_t>(n) / sizeof(wire::word));
+    const std::size_t bytes = in_part_size_ + static_cast<std::size_t>(n);
+    const std::size_t words = bytes / sizeof(wire::word), old = in_.size();
+    in_.resize(old + words);
+    if (words > 0) std::memcpy(in_.data() + old, chunk.data(), words * sizeof(wire::word));
+    in_part_size_ = bytes % sizeof(wire::word);
+    std::memcpy(in_part_.data(), chunk.data() + words * sizeof(wire::word), in_part_size_);
     return true;
 }
 
@@ -259,22 +274,28 @@ int Client::drain() {
         const std::size_t words = size_bytes / 4;
         if (avail < words) break;
 
-        const std::size_t nfds = fd_count_for(object, opcode);
-        const std::size_t fds_avail = in_fds_.size() - in_fd_head_;
-
-        RequestHandler h;
+        std::shared_ptr<const RequestHandler> h;
+        std::size_t nfds = 0;
         {
             std::lock_guard lock(mutex_);
-            auto it = objects_.find(object);
-            if (it != objects_.end()) h = it->second.handler;
+            if (const auto* o = objects_.find(object)) {
+                h = o->handler;
+                if (opcode < o->fd_counts.size()) nfds = o->fd_counts[opcode];
+            }
         }
+        const std::size_t fds_avail = in_fds_.size() - in_fd_head_;
+        if (lanes_ && nfds > fds_avail) {
+            post_error(kDisplayId, 0, "a message without the bytes of its descriptor");
+            return -1;
+        }
+        if (lanes_ && !in_record_) lanes_->ahead = lanes_->read + size_bytes;
 
         if (h) {
             wire::Decoder d{
                 std::span<const wire::word>(in_.data() + in_head_ + 2, words - 2),
                 std::span<const int>(in_fds_.data() + in_fd_head_, fds_avail),
                 0, 0, false};
-            h(opcode, d);
+            (*h)(opcode, d);
         } else {
             // A request for an object we do not know is a protocol violation:
             // unlike the client side, the server is the authority on what
@@ -288,12 +309,72 @@ int Client::drain() {
         ++handled;
 
         if (disconnecting_) break;
+        if (lanes_ && !in_record_) {
+            lanes_->read = lanes_->ahead;
+            for (auto& r : std::exchange(lanes_->kept, {}))
+                if (deliver(std::move(r)) < 0) return -1;
+            if (disconnecting_) break;
+        }
     }
+    return handled;
+}
+
+int Client::deliver(Record r) {
+    const wire::id_t object = r.object();
+    bool here = false;
+    {
+        std::lock_guard lock(mutex_);
+        const auto* o = objects_.find(object);
+        here = o != nullptr && o->born == r.born;
+    }
+    if (!here) {
+        if (object < kFirstServerId && r.born > lanes_->read) lanes_->keep(std::move(r));
+        return 0;
+    }
+    std::vector<wire::word> words = std::move(r.messages);
+    std::vector<int> fds;
+    for (auto& f : r.files) fds.push_back(f.release());
+    std::size_t head = 0, fd_head = 0;
+    const auto swap_in = [&] {
+        std::swap(in_, words);
+        std::swap(in_fds_, fds);
+        std::swap(in_head_, head);
+        std::swap(in_fd_head_, fd_head);
+        in_record_ = !in_record_;
+    };
+    swap_in();
+    const int n = drain();
+    swap_in();
+    for (std::size_t i = fd_head; i < fds.size(); ++i) ::close(fds[i]);
+    return n;
+}
+
+int Client::dispatch_carried() {
+    auto packets = lanes_->carrier().receive();
+    if (!packets) return -1;
+    int handled = 0;
+    for (const auto& p : *packets) {
+        const std::span<const std::byte> bytes{p};
+        int n = -1;
+        if (!bytes.empty() && bytes[0] == static_cast<std::byte>(Lane::control)) {
+            in_.erase(in_.begin(), in_.begin() + static_cast<long>(in_head_));
+            in_head_ = 0;
+            if (append_control(bytes.subspan(1), in_)) n = drain();
+            else post_error(kDisplayId, 0, "a control packet that is not whole words");
+        } else if (!bytes.empty() && bytes[0] == static_cast<std::byte>(Lane::blob)) {
+            if (auto r = read_record(bytes.subspan(1))) n = deliver(std::move(*r));
+            else post_error(kDisplayId, 0, "malformed blob record");
+        }
+        if (n < 0 || disconnecting_) return -1;
+        handled += n;
+    }
+    if (!flush()) return -1;
     return handled;
 }
 
 int Client::dispatch() {
     if (fd_ < 0) return -1;
+    if (lanes_) return dispatch_carried();
     if (!read_some()) return -1;
     const int n = drain();
     if (n < 0) return -1;
@@ -503,6 +584,14 @@ Client* Display::create_client(int fd) {
 
     clients_.push_back(std::make_unique<Client>(this, fd));
     Client& c = *clients_.back();
+    for (auto& f : client_created_) f(c);
+    return &c;
+}
+
+Client* Display::create_client(std::unique_ptr<Carrier> carrier) {
+    clients_.push_back(std::make_unique<Client>(this, std::move(carrier)));
+    Client& c = *clients_.back();
+    c.key_ = watch(c.fd(), &c);
     for (auto& f : client_created_) f(c);
     return &c;
 }

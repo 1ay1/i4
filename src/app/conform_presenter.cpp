@@ -213,6 +213,9 @@ void watch(Owned<O, 1>& output, Screen& s) {
                 f.tiles = e->tiles;
                 f.bytes.assign(reinterpret_cast<const char*>(canvas.pixels.data()), canvas.pixels.size());
             }
+        } else if (any(flags & O::flags::zstd)) {
+            const auto px = remote::unsqueeze(std::as_bytes(std::span{bytes}), static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4);
+            if (px) f.bytes.assign(reinterpret_cast<const char*>(px->data()), px->size());
         } else {
             f.bytes = std::move(bytes);
         }
@@ -259,9 +262,8 @@ void watch(Owned<O, 1>& output, Screen& s) {
 
 /// A peer that breaks a rule of i4_output_v1 `how` must be disconnected with `code`.
 template <class F>
-bool refused(const std::string& peers, O::error code, F how) {
-    Error err;
-    auto conn = Connection::connect(err, peers.c_str());
+bool refused(const Peers& peers, O::error code, F how) {
+    auto conn = dial(peers);
     if (!conn) return false;
     auto globals = Registry<Core>::discover(*conn, Proxy<wl_display>{conn.get(), 1});
     auto bound = globals.bind<P, 1>();
@@ -275,9 +277,8 @@ bool refused(const std::string& peers, O::error code, F how) {
 
 }  // namespace
 
-int presenter(const std::string& display) {
-    const std::string peers = "i4-peers." + display;
-    std::printf("i4-conform --presenter: i4_presenter_v1 on %s\n", peers.c_str());
+int presenter(const std::string& display, const Peers& peers) {
+    std::printf("i4-conform --presenter: i4_presenter_v1 on %s\n", peers.address.c_str());
     failures = 0;
 
     // -- the application: a window of known pixels, redrawn on every key ------
@@ -398,11 +399,8 @@ int presenter(const std::string& display) {
            "a frame acknowledged before ready is not_ready");
 
     // -- the presenter ------------------------------------------------------------
-    auto peer = Connection::connect(err, peers.c_str());
-    if (!peer) {
-        std::fprintf(stderr, "i4-conform: %s: %s\n", peers.c_str(), err.what.c_str());
-        return 2;
-    }
+    auto peer = dial(peers);
+    if (!peer) return 2;
     auto peer_globals = Registry<Core>::discover(*peer, Proxy<wl_display>{peer.get(), 1});
     auto bound = peer_globals.bind<P, 1>();
     auto bound_input = peer_globals.bind<I, 1>();
@@ -434,7 +432,8 @@ int presenter(const std::string& display) {
            "it is where the window manager put it, the size the application was told, shown, with its border");
     const auto raw = [&](const Frame& f) {
         return f.node == node && f.encoding == O::encoding::raw && f.width == width && f.height == height && f.scale == 120 &&
-               any(f.flags & O::flags::exact) && any(f.flags & O::flags::alone) && !any(f.flags & O::flags::alpha);
+               any(f.flags & O::flags::exact) && any(f.flags & O::flags::alone) && !any(f.flags & O::flags::alpha) &&
+               any(f.flags & O::flags::zstd) == peers.across();
     };
     expect(frames.size() == 1 && raw(frames[0]) && frames[0].generation == 1 && frames[0].serial == 1 && frames[0].input == 0,
            "its frame is raw, whole, exact and opaque, generation 1, of arrangement 1");
@@ -512,6 +511,21 @@ int presenter(const std::string& display) {
         expect(until(both, [&] { return tf.size() >= 3; }) && tiles(tf[2]) && any(tf[2].flags & O::flags::alone) && every(tf[2]) &&
                    tf[2].damage.empty() && tf[2].shows(shows),
                "refresh is answered with a frame that stands alone");
+
+        // This end stops reading while the application draws on: more than a
+        // link holds. What it then reads is not all of it, and ends with now.
+        if (peers.across()) {
+            constexpr std::size_t kDrawn = 24;
+            const auto had_tiles = tf.size(), had_raw = frames.size();
+            for (std::size_t i = 0; i < kDrawn; ++i) {
+                paint(false, i % 4 == 3);
+                if (!app->roundtrip()) break;
+            }
+            expect(until(both, [&] { return tf.size() > had_tiles && tf.back().shows(shows) && frames.back().shows(shows); }),
+                   "a screen that fell behind catches up with the application's pixels");
+            std::printf("        (%zu drawn; %zu came as tiles, %zu raw)\n", kDrawn, tf.size() - had_tiles, frames.size() - had_raw);
+            expect(tf.size() - had_tiles < kDrawn && frames.size() - had_raw < kDrawn, "and is not sent every frame it missed");
+        }
         out.send<O::requests::destroy>();
         (void)peer->roundtrip();
     }
@@ -526,6 +540,13 @@ int presenter(const std::string& display) {
     direct.send<O::requests::format>(kXr24, 0u, 0u);
     direct.send<O::requests::ready>();
     const auto& pf = placed.frames;
+    // What the application's last buffer is made of: kept to the end.
+    ShmPool gpu;
+    std::optional<Owned<wl_buffer, 1>> gpu_buffer;
+    if (peers.across()) {
+        expect(until(both, [&] { return !pf.empty(); }) && raw(pf[0]) && pf[0].shows(shows) && placed.described == 0,
+               "memory is not shared across a network: an output that asks for buffers is sent the next encoding it named");
+    } else {
     const auto described = [&](const Frame& f) -> const Described* {
         const auto it = placed.buffers.find(f.buffer);
         return it == placed.buffers.end() ? nullptr : it->second.get();
@@ -571,8 +592,7 @@ int presenter(const std::string& display) {
         else ::poll(nullptr, 0, 5);
     }
     expect(dmabuf.has_value(), "with only that screen left, applications are offered linux-dmabuf");
-    auto gpu = ShmPool::create(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4);
-    std::optional<Owned<wl_buffer, 1>> gpu_buffer;
+    gpu = ShmPool::create(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4);
     if (dmabuf && gpu) {
         ++picture, patched = 0;
         for (std::int32_t y = 0; y < height; ++y)
@@ -604,6 +624,7 @@ int presenter(const std::string& display) {
     const auto* last = pf.size() >= 4 ? described(pf[3]) : nullptr;
     expect(until(both, [&] { return gone() >= 2; }) && gone() == 2 && (!last || last->gone == 0),
            "a buffer the application destroys is gone from the screen that was shown it");
+    }
 
     // The window goes: so does its node, as the next arrangement.
     toplevel.send<xdg_toplevel::requests::destroy>();

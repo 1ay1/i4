@@ -1,7 +1,7 @@
 # i4d as an open display server
 
-**Status: the protocol is written; the control and input roles are served,
-and the presenter with its raw encoding; the manager is not yet.** The four roles are specified in
+**Status: the protocol is written; the control, input and presenter roles
+are served (no video yet); the manager is not.** The four roles are specified in
 `protocols/i4/` (XML, plus `README.md` for how messages are carried and for
 what is served short of the XML), validated by
 `wayland-scanner`, compiled as libwayland's own generated C (a ctest), and
@@ -60,39 +60,45 @@ a peer binds only what it needs and what its key allows.
 
 | Role | It hears | It says | How many |
 |------|----------|---------|----------|
-| **manager** | windows appear, change, ask, close; outputs; its bindings firing; what has the keyboard | place, show, stack, focus, close; bindings; decorations; properties | one per output |
+| **manager** | windows appear, change, ask, close; outputs; its bindings firing; what has the keyboard | place, show, stack, focus, close; bindings; decorations; properties | one per session (others may wait) |
 | **presenter** | the scene on its outputs; frames | its outputs; shown / released / refresh | any number |
 | **input** | the cursor's look; whether a text field is active | keys, pointer, touch, text | any number |
-| **control** | the app list; replies | spawn; a message for a manager | any number |
+| **control** | the app list; replies | spawn; a message for the manager | any number |
 
-- **i4-head** takes all four and embeds the i3 tree (`wm`, unchanged) as its
-  manager. The manager sits where the keyboard is, so window management is
-  instant with nothing to predict and nothing to reconcile. `link/predict`
-  and the replica are deleted.
+- **i4-head** takes all four and embeds the i3 tree (`wm`, unchanged), to be
+  the session's manager. The manager then sits where the keyboard is, so
+  window management is instant with nothing to predict and nothing to
+  reconcile. `link/predict` and the replica are deleted.
 - **i4-wm** is the same `wm` code as a standalone manager, run beside i4d.
   It serves heads that only present: a browser tab, a phone, a TV.
 - **A third-party window manager** takes `manager` and nothing else. It
   never touches a pixel.
 - **A third-party head** takes `presenter` + `input`. It never sees a tree.
 
-**A manager holds outputs, one manager per output.** Every head manages the
-screens it brought, so every head has instant window management, all the
-time, however many are attached.
+**A session has one manager, for every output.** Two heads attached at once
+are two monitors of one desk: one tree, one set of workspaces, one keyboard
+focus. Moving a window from the laptop to the phone is one move in that
+tree.
 
-- A manager `claim`s outputs: a head its own, a standalone manager the ones
-  nobody holds. `claim(replace)` is `wm --replace`.
-- Every manager sees every window; only its holder arranges it. `take`
-  pulls a window from wherever it is ("my browser, onto my phone") and
-  always succeeds: every manager of a session acts for the same person.
-  `give(output)` hands one to another output's manager.
-- A new window goes to the manager whose control peer spawned it, else to
-  the one whose window has the keyboard, else to nobody.
-- A window whose output is gone waits, running and unshown, until a manager
-  takes it. Its properties are still on it.
+- A peer becomes the manager with `claim`. If somebody already manages, only
+  `claim(replace)` is given: `wm --replace`.
+- Any number of peers may bind the role and wait. They hear everything the
+  manager hears and arrange nothing, so whoever takes over knows the
+  session already.
+- When the manager goes, the windows stay where it put them, and the first
+  to `claim` carries on from the tree in the session's properties.
+- A new window is the manager's to place. If the program was started for an
+  output (`spawn`), the window says so (`origin`).
+- A window whose output is gone runs on, unshown, until the manager places
+  it on another.
 
-The price: two heads attached at once have separate workspaces, and moving a
-window between them is a hand-over, not one move in one tree. One head with
-several monitors still has one manager for all of them.
+**The manager follows the person.** Window management is instant only on the
+head the manager is in; keys typed on another head go to it as bindings, by
+way of the server. So an i4-head that is typed on while another i4-head
+manages takes over: `claim(replace)`, once, and it is instant from then on.
+The tree does not move, because it is in the session. This is i4-head's
+choice and not the protocol's: started with another window manager in
+charge, it is told not to claim, and only presents.
 
 ## Objects
 
@@ -142,14 +148,15 @@ server  -> manager                                         settled 12
 - Per window, pending until `commit`: `place(output, x, y, w, h)`,
   `show` / `hide`, `raise`, `stack_above(window)`, `states(tiled,
   fullscreen, ...)`, `decoration`, `border(edges, width, argb)`. Per manager:
-  `focus(window)`. At once: `take`, `give`, `close`, properties.
+  `focus(window)`. At once: `close`, properties.
 - A new window is hidden until its manager shows it. `place` with size 0
   lets it choose its own; the manager then hears `dimensions` and places it
   where that size belongs before anyone sees it.
 - **The manager numbers its own commits.** It does not wait to be told a
   serial, so the head it lives in can stamp input with the commit it was
   made under (see Input) in the same frame.
-- `expect(output, w, h)`: the size the next new window will probably get.
+- `expect(output, w, h)`: the size the next new window will probably get
+  (one started for that output, or with none named, any).
   The server configures a new window with it at once and tells the manager;
   the manager's commit usually confirms it. Without this a manager across a
   network adds a round trip before an app learns its size. The server
@@ -167,19 +174,19 @@ server  -> manager                                         settled 12
   chose. A manager that attaches is sent every window, then `update`.
 - **Bindings** work as X key grabs do. `bind_key` (an evdev code),
   `bind_sym` (a keysym, so a binding means the same letter on every head's
-  layout) and `bind_button`; matching input from the devices of an output
-  the manager holds is consumed and comes to it as `binding(serial, id,
-  pressed)`. An i3 mode is a different binding set in the next commit.
+  layout) and `bind_button`; matching input from any head's devices is
+  consumed and comes to the manager as `binding(serial, id, pressed)`. An
+  i3 mode is a different binding set in the next commit.
 - **Input waits for the manager's answer.** After a `binding` the server
   holds later input from that output until `handled(serial)`, at most
-  200 ms. The key typed right after a chord meets what the chord did. A
-  manager in its head needs neither: it sees the keys first.
+  200 ms. The key typed right after a chord meets what the chord did. For
+  its own head's keys a manager needs neither: it sees them first.
 - **Interactive move and resize** is `grab(output, cursor)`: the manager
   gets every pointer position as `drag` until the buttons are up. It answers
   a bound button, a press on a decoration, or a window asking to be moved by
   its own title bar.
-- `keyboard(holder)` says what has the keyboard when it is not the
-  manager's own window: another manager's, a launcher, a lock screen. A
+- `keyboard(who)` says what has the keyboard when it is not the window the
+  manager focused: a launcher, a lock screen. A
   layer surface that keeps the keyboard has it over the focus, not instead
   of it; the focus returns by itself.
 - **Look.** `border` is enough to show the focus on any head. Anything
@@ -243,12 +250,12 @@ the page around it travels as tiles.
 - Keys are evdev codes with the head's XKB keymap, as today. Every platform
   maps into them once (`src/head/keys.hpp` is that table for mayag).
 - An input device belongs to an output: its positions are in that output's
-  pixels and its keys meet that output's manager's bindings first.
+  pixels. Its keys meet the manager's bindings first.
 - The pointer is sent in output coordinates. **The server hit-tests**: it
   has the scene, the stacking and each surface's input region. A head never
   needs to know what a subsurface is to deliver a click.
 - **Input is stamped with the commit it was made under**, and the server
-  applies it only after that commit. A head whose manager has just focused
+  applies it only after that commit. A managing head that has just focused
   window 7 and then sees a key will have that key typed into 7, even if
   the key's datagram overtakes the commit.
 - Edges (key, button, touch down and up, text) are numbered and never lost.
@@ -285,7 +292,7 @@ The targets in promise 2 are targets, not measurements.
 | What | How |
 |------|-----|
 | the pointer | drawn on the head's own cursor plane (today) |
-| focus, move, resize, layout, workspace | the manager is in the head |
+| focus, move, resize, layout, workspace | the manager is in the head being typed on; the first key on another head moves it there |
 | a window's new size, before the app redraws | its old pixels, stretched or cropped, settle when a frame tagged with the new serial lands |
 | scrolling | predicted on the head, settled by the server's row moves (today) |
 | switching workspace | hidden windows are warm: the last frame is already there |
@@ -374,9 +381,46 @@ What measuring found, both fixed:
 
 Not yet known: whether promise 2 holds. The machine these were taken on
 was never quiet (load 20 to 40 on 12 cores). The local link's 90th
-percentile there is 2.5 to 2.8 ms against a median of 0.25, a step the
-size of a scheduler slice, which is probably what it is; and medians over
-the simulated paths came out between 0.4 and 2.4 ms from run to run.
+percentile there is 1.1 to 1.4 ms against a median of 0.25 to 0.4 (it was
+1.5 to 1.8 before i4d asked for a short scheduler slice, below); and
+medians over the simulated paths came out between 0.4 and 2.4 ms from run
+to run.
+
+### Against another compositor
+
+`i4-conform --race` asks the same work of i4d and of a headless sway, in
+turns, from one application: a round trip, a key, a focus change, a layout
+change, a window opened and closed. It prints both, with the CPU time each
+server used, and fails where sway's median is the lower. One run, with 8
+windows and then 50, beside a compile (load 22 on 12 cores); microseconds
+at the median:
+
+| | i4d, 8 | sway, 8 | i4d, 50 | sway, 50 |
+|---|---|---|---|---|
+| round trip | 6 | 7 | 7 | 7 |
+| key | 8 | 9 | 8 | 8 |
+| focus | 36 | 105 | 25 | 376 |
+| layout | 143 | 1243 | 170 | 26213 |
+| open | 184 | 797 | 127 | 2530 |
+| close | 145 | 608 | 126 | 2477 |
+
+The first two are a tie, and will stay one: what is left there is the
+kernel changing processes, twice. The rest is not like for like. sway draws,
+here in software, and i4d leaves drawing to a head, whose time this does not
+count; and sway waits for every window to redraw before it shows a layout.
+
+What it found in i4d, all fixed:
+
+- **A session on one machine loaded the GPU encoder**, which only a head
+  across a network uses: 0.9 s to start and 260 MB. It is a module now
+  (`i4-encoder.so`), opened for `--remote`. Without it: 5 ms and 7 MB.
+- **A frame to a local head cost a system call, and two more to copy its
+  descriptor.** Everything one turn has for a head now goes in one call, and
+  descriptors are lent to the queue.
+- **i4d waited its turn behind compilers.** It asks the scheduler for the
+  shortest slice, which needs no privilege. Realtime priority, as sway takes,
+  was measured and is worse here: no better for keys, and slower to lay out
+  windows, because it takes the processor from the clients i4d waits for.
 
 ## Wire
 
@@ -453,6 +497,7 @@ arrange():
     top.place(output, 0, 0, output.w, output.h); top.show(); focus(top)
     commit(n++)
 
+at the start:            claim(replace = 0)
 on window(w):            windows.push(w)
 on closed(w):            windows.remove(w)
 on update:               arrange()
@@ -487,9 +532,14 @@ whole Wayland side toward apps stay as they are.
 
 ## What it costs
 
-- **Two heads at once are two desks.** Today two heads share one tree and
-  both predict. Here each manages its own screens, instantly, with its own
-  workspaces; a window crosses between them by `take` or `give`.
+- **One head at a time is instant.** Today two heads share one tree and both
+  predict. Here they share it and one of them manages. Going over to the
+  other costs its first chord a round trip to claim. Two people typing
+  chords on two heads at once pass the manager back and forth, and each
+  chord waits for that.
+- **The tree travels.** Whoever may take over must have it, so the manager
+  writes it to the session's properties with every change: a few kilobytes
+  a commit, in values of at most 2048 bytes.
 - **A presenter composites nodes.** More than blitting one image per
   window, though it is drawing rectangles in list order.
 - **A manager far from its head is laggy.** i4-wm beside i4d serving a
@@ -525,9 +575,10 @@ Each step leaves ctest green and i4-head working.
    look; `i4-conform --input`), and so is `i4_presenter_v1`: the scene as
    nodes, and each frame as `raw`, as `tiles`, or in place as `buffer` (a
    wl_shm pool or a GPU buffer), after the application's damage
-   (`i4-conform --presenter` checks the pixels one by one). Next: video,
-   and the carriers across a network (the lanes in
-   `protocols/i4/README.md`). i4-head cannot move yet: what it asks of the
+   (`i4-conform --presenter` checks the pixels one by one). All of it
+   crosses a network as well, over the sealed TCP link in the control and
+   blob lanes (`i4d --peers-remote`, `i4-conform --across`). Next: video,
+   and the datagram lane (`protocols/i4/README.md`). i4-head cannot move yet: what it asks of the
    session today (`up::Request`, against its replica of `wm::State`) has no
    role to go to until the manager is one.
 4. Split `session.cpp`: scene store in the server, `wm` behind the manager
@@ -553,8 +604,10 @@ Clipboard between head and session is a fifth role with the shape of
 1. **Strict Wayland wire for control**, rather than a new encoding. It buys
    every existing Wayland library for local managers; it costs the separate
    blob lane.
-2. **One manager per output**, rather than one per session: every head is
-   instant. Decided for speed; the price is under "What it costs".
+2. **One manager per session**, rather than one per output: one desk, however
+   many heads show it, and no windows changing hands between managers. It
+   moves to the head in use, so that head is instant; the price is under
+   "What it costs".
 3. **Nodes composited by the presenter**, rather than windows flattened on
    the server.
 4. **The server draws nothing.** `border` is in the protocol so the focus

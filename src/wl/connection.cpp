@@ -5,8 +5,10 @@
 
 #include <cerrno>
 #include <cstring>
+#include <utility>
 
 #include "i4/wl/connection.hpp"
+#include "i4/wl/role.hpp"
 
 namespace i4::wl {
 
@@ -30,6 +32,12 @@ Connection::Connection(int fd) : fd_(fd) {
 
 std::unique_ptr<Connection> Connection::adopt(int fd) {
     return std::unique_ptr<Connection>(new Connection(fd));
+}
+
+std::unique_ptr<Connection> Connection::adopt(std::unique_ptr<Carrier> carrier) {
+    std::unique_ptr<Connection> c{new Connection(carrier->fd())};
+    c->lanes_ = std::make_unique<Lanes>(std::move(carrier));
+    return c;
 }
 
 std::unique_ptr<Connection> Connection::connect(Error& err, const char* name) {
@@ -85,7 +93,10 @@ std::unique_ptr<Connection> Connection::connect(Error& err, const char* name) {
 
 void Connection::close() {
     if (fd_ >= 0) {
-        ::close(fd_);
+        // A carrier closes its own, when the connection goes: a message may
+        // still be sent (a handle's destructor), and has to end somewhere.
+        if (lanes_) ::shutdown(fd_, SHUT_RDWR);
+        else ::close(fd_);
         fd_ = -1;
     }
     // Descriptors the compositor sent that no handler claimed. SCM_RIGHTS put
@@ -102,6 +113,7 @@ void Connection::close() {
 // ---------------------------------------------------------------------------
 bool Connection::flush() {
     std::lock_guard send_lock(out_mutex_);
+    if (lanes_) return flush_carried();
     if (out_.empty() && out_fds_.empty()) return true;
     if (fd_ < 0) return false;
 
@@ -156,9 +168,107 @@ bool Connection::flush() {
 }
 
 // ---------------------------------------------------------------------------
+// The same three things where descriptors cannot travel (lanes.hpp)
+// ---------------------------------------------------------------------------
+void Connection::message_ended(std::size_t header, wire::id_t made) {
+    lanes_->ended(out_, out_fds_, header, [this](wire::id_t object) -> std::uint64_t {
+        std::lock_guard lock(state_mutex_);
+        const auto it = births_.find(object);
+        return it == births_.end() ? 0 : it->second;
+    });
+    if (made == 0) return;
+    std::lock_guard lock(state_mutex_);
+    births_[made] = lanes_->offset(out_);
+}
+
+bool Connection::flush_carried() {
+    if (fd_ < 0) return false;
+    bool ok = lanes_->flush(out_);
+    while (ok && lanes_->carrier().wants_write()) {
+        pollfd p{fd_, POLLOUT, 0};
+        if (::poll(&p, 1, -1) < 0 && errno != EINTR) ok = false;
+        else ok = lanes_->carrier().flush();
+    }
+    if (!ok) fail(Error::Kind::io, "the network link is gone");
+    return ok;
+}
+
+bool Connection::read_carried() {
+    for (;;) {
+        auto packets = lanes_->carrier().receive();
+        if (!packets) {
+            fail(Error::Kind::io, "compositor closed the connection");
+            return false;
+        }
+        if (!packets->empty() || nonblocking_read_) {
+            arrived_ = std::move(*packets);
+            return true;
+        }
+        pollfd p{fd_, POLLIN, 0};
+        if (::poll(&p, 1, -1) < 0 && errno != EINTR) {
+            fail(Error::Kind::io, std::string("poll(): ") + std::strerror(errno));
+            return false;
+        }
+    }
+}
+
+int Connection::route_carried() {
+    int routed = 0;
+    for (const auto& p : std::exchange(arrived_, {})) {
+        const std::span<const std::byte> bytes{p};
+        int n = -1;
+        if (!bytes.empty() && bytes[0] == static_cast<std::byte>(Lane::control)) {
+            in_.erase(in_.begin(), in_.begin() + static_cast<long>(in_head_));
+            in_head_ = 0;
+            if (append_control(bytes.subspan(1), in_)) n = route_incoming();
+        } else if (!bytes.empty() && bytes[0] == static_cast<std::byte>(Lane::blob)) {
+            if (auto r = read_record(bytes.subspan(1))) n = deliver(std::move(*r));
+        }
+        if (n < 0) {
+            fail(Error::Kind::malformed, "a packet that is not of a lane, or not whole");
+            return -1;
+        }
+        routed += n;
+    }
+    return routed;
+}
+
+int Connection::deliver(Record r) {
+    const wire::id_t object = r.object();
+    bool here = false;
+    {
+        std::lock_guard lock(state_mutex_);
+        const auto it = births_.find(object);
+        here = it != births_.end() && it->second == r.born;
+    }
+    if (!here) {
+        // Ours: it is gone. The server's: gone, or not yet heard of.
+        if (object >= ServerRole::id_base && r.born > lanes_->read) lanes_->keep(std::move(r));
+        return 0;
+    }
+    std::vector<wire::word> words = std::move(r.messages);
+    std::vector<int> fds;
+    for (auto& f : r.files) fds.push_back(f.release());
+    std::size_t head = 0, fd_head = 0;
+    const auto swap_in = [&] {
+        std::swap(in_, words);
+        std::swap(in_fds_, fds);
+        std::swap(in_head_, head);
+        std::swap(in_fd_head_, fd_head);
+        in_record_ = !in_record_;
+    };
+    swap_in();
+    const int n = route_incoming();
+    swap_in();
+    for (std::size_t i = fd_head; i < fds.size(); ++i) ::close(fds[i]);
+    return n;
+}
+
+// ---------------------------------------------------------------------------
 // read
 // ---------------------------------------------------------------------------
 bool Connection::read_some() {
+    if (lanes_) return read_carried();
     // Compact the input buffer before growing it.
     if (in_head_ > 0) {
         in_.erase(in_.begin(), in_.begin() + static_cast<long>(in_head_));
@@ -326,6 +436,7 @@ int Connection::route_incoming() {
         const std::size_t size_words = size_bytes / 4;
         if (avail < size_words) break;  // message still in flight
 
+        if (lanes_ && !in_record_) lanes_->ahead = lanes_->read + size_bytes;
         const std::size_t fds_available = in_fds_.size() - in_fd_head_;
         const RawEvent ev{
             object, opcode,
@@ -339,6 +450,10 @@ int Connection::route_incoming() {
         // before any thread observes the consequences.
         if (!handle_display_event(ev)) {
             const std::size_t nfds = account(ev);
+            if (lanes_ && nfds > fds_available) {
+                fail(Error::Kind::malformed, "a message without the bytes of its descriptor");
+                return -1;
+            }
 
             std::shared_ptr<EventQueue> q;
             {
@@ -359,6 +474,12 @@ int Connection::route_incoming() {
 
         in_head_ += size_words;
         ++routed;
+
+        if (lanes_ && !in_record_) {
+            lanes_->read = lanes_->ahead;
+            for (auto& r : std::exchange(lanes_->kept, {}))
+                if (deliver(std::move(r)) < 0) return -1;
+        }
 
         {
             std::lock_guard lock(state_mutex_);
@@ -381,6 +502,7 @@ std::size_t Connection::account(const RawEvent& ev) {
             const wire::id_t born = ev.body[b.word];
             shapes_[born] = b.shape();
             zombies_.erase(born);
+            if (lanes_) births_[born] = lanes_->ahead;
             // Its events run where its creator's do, or they could run
             // before the handler that claims it.
             if (auto q = object_queue_.find(ev.object); q != object_queue_.end()) {
@@ -447,6 +569,7 @@ void Connection::reclaim_retired_ids() {
         if (zombies_.erase(id) == 0) continue;
         handlers_.erase(id);
         shapes_.erase(id);
+        births_.erase(id);
         object_queue_.erase(id);
         ids_.release(id);
     }
@@ -552,7 +675,12 @@ int Connection::dispatch_queue_timeout(EventQueue& q,
         if (n > 0) return n;
         guard = prepare_read(q);
     }
-    if (!guard.read()) return -1;
+    // Readable is not yet a whole packet, on a carrier: do not wait past
+    // the timeout for the rest of one.
+    nonblocking_read_ = lanes_ != nullptr;
+    const bool ok_read = guard.read();
+    nonblocking_read_ = false;
+    if (!ok_read) return -1;
     return dispatch_queue_pending(q);
 }
 
@@ -624,7 +752,7 @@ bool Connection::do_read() {
     // The actual socket read happens without reader_mutex_ held, so other
     // threads can queue up behind us instead of serializing on the syscall.
     const bool got = read_some();
-    const int routed = got ? route_incoming() : -1;
+    const int routed = !got ? -1 : lanes_ ? route_carried() : route_incoming();
 
     lock.lock();
     reader_active_ = false;

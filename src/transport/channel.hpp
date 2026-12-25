@@ -35,6 +35,7 @@
 #include <expected>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -88,6 +89,11 @@ public:
 
     /// Queue a packet and write as much of the queue as the socket takes.
     std::expected<void, ChannelError> send(std::vector<std::byte> bytes, std::vector<Fd> fds = {});
+    /// Queue a packet for the next flush(), which sends many in one call.
+    /// Its fds are lent, not given: `keep` holds them open until they are
+    /// sent. Not for a remote channel.
+    std::expected<void, ChannelError> post(std::vector<std::byte> bytes, std::span<const int> fds,
+                                           std::shared_ptr<const void> keep);
     /// Write what is queued. Call when the socket is writable.
     std::expected<void, ChannelError> flush();
     [[nodiscard]] bool wants_write() const { return !out_.empty(); }
@@ -115,11 +121,19 @@ public:
 
 private:
     struct Secure;
+    static constexpr std::size_t max_fds = 8;  // in one packet
+    struct Queued {
+        std::vector<std::byte> bytes{};
+        std::array<int, max_fds> fds{};
+        std::size_t fd_count = 0;
+        std::vector<Fd> owned{};             // fds given to us, or
+        std::shared_ptr<const void> keep{};  // what holds those lent to us
+    };
     std::expected<void, ChannelError> queue_frame(const std::vector<std::byte>& payload);
     std::expected<bool, ChannelError> handshake_server(const std::vector<std::byte>& hello);
 
     Fd socket_;
-    std::deque<Packet> out_;
+    std::deque<Queued> out_;
     bool stream_ = false;
     std::size_t written_ = 0;          // stream: bytes of out_.front() (with its header) already sent
     std::vector<std::byte> in_;        // stream: bytes read, not yet a whole packet

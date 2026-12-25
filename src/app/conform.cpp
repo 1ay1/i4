@@ -4,8 +4,12 @@
 //                        [--check] [--i4d PATH] [--keep]
 //   i4-conform --encode WxH [--keys N]
 //   i4-conform --control [--i4d PATH] [--keep]
-//   i4-conform --input [--i4d PATH] [--keep]
-//   i4-conform --presenter [--i4d PATH] [--keep]
+//   i4-conform --input [--across] [--i4d PATH] [--keep]
+//   i4-conform --presenter [--across] [--i4d PATH] [--keep]
+//   i4-conform --race [--keys N] [--windows N] [--i4d PATH] [--keep]
+//
+// --across: the peer is not on this machine. It connects to i4d's
+// --peers-remote port and speaks in lanes (protocols/i4/README.md).
 //
 // Starts a real i4d on private sockets, an app that answers every key with
 // a frame (conform_echo.cpp), and a head with no screen (conform_head.cpp),
@@ -27,6 +31,9 @@
 // --input does the same for i4_input_v1, with an application beside the
 // peer to say what it was told (conform_input.cpp); --presenter for
 // i4_presenter_v1, with an application of known pixels (conform_presenter.cpp).
+//
+// --race asks the same work of i4d and of a headless sway, in turns, and
+// fails where sway's median is the lower (conform_race.cpp).
 
 #include <fcntl.h>
 #include <signal.h>
@@ -43,7 +50,10 @@
 #include <memory>
 #include <string_view>
 
+#include <i4/wl/connection.hpp>
+
 #include "../remote/tiles.hpp"
+#include "../transport/carrier.hpp"
 #include "conform.hpp"
 
 namespace {
@@ -176,13 +186,21 @@ struct Daemon {
     } tidy;  // first: removed last, after i4d is gone
     std::string dir, link, remote, key_path;
     std::uint16_t port = 0;
+    std::string peers_remote;
     transport::Key key{};
     Child server;
+
+    [[nodiscard]] Peers peers(bool across) const;
 };
 
 constexpr const char* kDisplay = "wayland-conform";
 
-std::unique_ptr<Daemon> start(const std::string& i4d, bool keep) {
+Peers Daemon::peers(bool across) const {
+    return across ? Peers{peers_remote, &key} : Peers{std::string{"i4-peers."} + kDisplay};
+}
+
+/// `local`: no head or peer can come over a network (it loads what they need).
+std::unique_ptr<Daemon> start(const std::string& i4d, bool keep, bool local = false) {
     char tmpl[] = "/tmp/i4-conform-XXXXXX";
     const char* made = ::mkdtemp(tmpl);
     if (made == nullptr) {
@@ -214,18 +232,26 @@ std::unique_ptr<Daemon> start(const std::string& i4d, bool keep) {
         return nullptr;
     }
     d->remote = "tcp:127.0.0.1:" + std::to_string(d->port);
+    std::uint16_t peers_port = free_port();
+    for (int i = 0; i < 20 && peers_port == d->port; ++i) peers_port = free_port();
+    d->peers_remote = "tcp:127.0.0.1:" + std::to_string(peers_port);
 
     d->server.pid = ::fork();
     if (d->server.pid == 0) {
         child_setup(dir + "/i4d.log");
-        ::execl(i4d.c_str(), "i4d", "--socket", kDisplay, "--link", d->link.c_str(), "--remote", d->remote.c_str(), "--key",
-                d->key_path.c_str(), "--output", "800x600", static_cast<char*>(nullptr));
+        if (local)
+            ::execl(i4d.c_str(), "i4d", "--socket", kDisplay, "--link", d->link.c_str(), "--output", "1920x1080",
+                    static_cast<char*>(nullptr));
+        else
+            ::execl(i4d.c_str(), "i4d", "--socket", kDisplay, "--link", d->link.c_str(), "--remote", d->remote.c_str(),
+                    "--peers-remote", d->peers_remote.c_str(), "--key", d->key_path.c_str(), "--output", "800x600",
+                    static_cast<char*>(nullptr));
         std::perror(i4d.c_str());
         std::_Exit(127);
     }
     const auto up_by = Clock::now() + std::chrono::seconds(10);
     while (!(is_socket(d->link) && is_socket(dir + "/" + kDisplay) && is_socket(dir + "/i4-peers." + kDisplay) &&
-             transport::load_key(d->key_path, false))) {
+             (local || transport::load_key(d->key_path, false)))) {
         if (!d->server.running() || Clock::now() > up_by) {
             std::fprintf(stderr, "i4-conform: %s did not start:\n", i4d.c_str());
             print_file(dir + "/i4d.log");
@@ -233,7 +259,7 @@ std::unique_ptr<Daemon> start(const std::string& i4d, bool keep) {
         }
         ::usleep(2000);
     }
-    d->key = *transport::load_key(d->key_path, false);
+    if (!local) d->key = *transport::load_key(d->key_path, false);
     return d;
 }
 
@@ -330,9 +356,25 @@ int latency(int keys, const std::string& which, std::chrono::microseconds draw, 
 
 }  // namespace
 
+std::unique_ptr<wl::Connection> i4::conform::dial(const Peers& peers) {
+    if (!peers.across()) {
+        wl::Error err;
+        auto conn = wl::Connection::connect(err, peers.address.c_str());
+        if (!conn) std::fprintf(stderr, "i4-conform: %s: %s\n", peers.address.c_str(), err.what.c_str());
+        return conn;
+    }
+    auto ch = transport::Channel::connect(peers.address, peers.key);
+    if (!ch) {
+        std::fprintf(stderr, "i4-conform: %s: cannot connect\n", peers.address.c_str());
+        return nullptr;
+    }
+    return wl::Connection::adopt(std::make_unique<transport::ChannelCarrier>(std::move(*ch)));
+}
+
 int main(int argc, char** argv) {
-    bool want_latency = false, want_control = false, want_input = false, want_presenter = false, check = false, keep = false;
-    int keys = 200, enc_w = 0, enc_h = 0;
+    bool want_latency = false, want_control = false, want_input = false, want_presenter = false, want_race = false, across = false,
+         check = false, keep = false;
+    int keys = 200, enc_w = 0, enc_h = 0, windows = 8;
     long draw_us = 0;
     std::string which = "local,remote,lan,wifi,mobile", i4d = beside_me("i4d");
     for (int i = 1; i < argc; ++i) {
@@ -341,19 +383,24 @@ int main(int argc, char** argv) {
         else if (a == "--control") want_control = true;
         else if (a == "--input") want_input = true;
         else if (a == "--presenter") want_presenter = true;
+        else if (a == "--race") want_race = true;
+        else if (a == "--across") across = true;
         else if (a == "--check") check = true;
         else if (a == "--keep") keep = true;
         else if (a == "--keys" && i + 1 < argc) keys = std::max(1, std::atoi(argv[++i]));
+        else if (a == "--windows" && i + 1 < argc) windows = std::max(2, std::atoi(argv[++i]));
         else if (a == "--net" && i + 1 < argc) which = argv[++i];
         else if (a == "--draw-us" && i + 1 < argc) draw_us = std::max(0L, std::atol(argv[++i]));
         else if (a == "--i4d" && i + 1 < argc) i4d = argv[++i];
         else if (a == "--encode" && i + 1 < argc) std::sscanf(argv[++i], "%dx%d", &enc_w, &enc_h);
     }
     if (enc_w > 0 && enc_h > 0) return encode_cost(enc_w, enc_h, std::min(keys, 500));
-    if (!want_latency && !want_control && !want_input && !want_presenter) {
+    if (!want_latency && !want_control && !want_input && !want_presenter && !want_race) {
         std::fprintf(stderr, "usage: i4-conform --latency [--keys N] [--net local,remote,lan,wifi,mobile] [--draw-us N] [--check] "
                              "[--i4d PATH] [--keep]\n       i4-conform --encode WxH [--keys N]\n"
-                             "       i4-conform --control [--i4d PATH] [--keep]\n       i4-conform --input [--i4d PATH] [--keep]\n       i4-conform --presenter [--i4d PATH] [--keep]\n");
+                             "       i4-conform --control [--i4d PATH] [--keep]\n       i4-conform --input [--across] [--i4d PATH] [--keep]\n"
+                             "       i4-conform --presenter [--across] [--i4d PATH] [--keep]\n"
+                             "       i4-conform --race [--keys N] [--windows N] [--i4d PATH] [--keep]\n");
         return 2;
     }
     ::signal(SIGPIPE, SIG_IGN);
@@ -372,7 +419,7 @@ int main(int argc, char** argv) {
     if (want_input) {
         const auto daemon = start(i4d, keep);
         if (!daemon) return 2;
-        const int r = input(kDisplay);
+        const int r = input(kDisplay, daemon->peers(across));
         if (r != 0) print_file(daemon->dir + "/i4d.log");
         if (keep) std::printf("logs kept in %s\n", daemon->dir.c_str());
         if (r != 0) return r;
@@ -380,8 +427,15 @@ int main(int argc, char** argv) {
     if (want_presenter) {
         const auto daemon = start(i4d, keep);
         if (!daemon) return 2;
-        const int r = presenter(kDisplay);
+        const int r = presenter(kDisplay, daemon->peers(across));
         if (r != 0) print_file(daemon->dir + "/i4d.log");
+        if (keep) std::printf("logs kept in %s\n", daemon->dir.c_str());
+        if (r != 0) return r;
+    }
+    if (want_race) {
+        const auto daemon = start(i4d, keep, true);
+        if (!daemon) return 2;
+        const int r = race(kDisplay, daemon->peers(false), daemon->server.pid, daemon->link, daemon->dir, keys, windows);
         if (keep) std::printf("logs kept in %s\n", daemon->dir.c_str());
         if (r != 0) return r;
     }

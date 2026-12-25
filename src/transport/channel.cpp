@@ -1,6 +1,7 @@
 // src/transport/channel.cpp — SOCK_SEQPACKET with SCM_RIGHTS, or TCP.
 #include "channel.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <cerrno>
@@ -65,7 +66,33 @@ int accept_nb(int listener) {
 #endif
 }
 
-constexpr std::size_t max_fds = 8;
+/// Packets moved by one system call, where there is a call that moves many.
+#if defined(__linux__)
+constexpr std::size_t kBatch = 8;
+#else
+constexpr std::size_t kBatch = 1;
+struct mmsghdr {
+    msghdr msg_hdr;
+    unsigned int msg_len;
+};
+int sendmmsg(int fd, mmsghdr* m, unsigned int, int flags) {
+    const ssize_t n = ::sendmsg(fd, &m->msg_hdr, flags);
+    if (n < 0) return -1;
+    m->msg_len = static_cast<unsigned int>(n);
+    return 1;
+}
+int recvmmsg(int fd, mmsghdr* m, unsigned int, int flags, timespec*) {
+    const ssize_t n = ::recvmsg(fd, &m->msg_hdr, flags);
+    if (n < 0) return -1;
+    m->msg_len = static_cast<unsigned int>(n);
+    return 1;
+}
+#endif
+/// Room for `N` descriptors beside a packet.
+template <std::size_t N>
+struct alignas(cmsghdr) Control {
+    std::array<char, CMSG_SPACE(sizeof(int) * N)> bytes;
+};
 
 std::expected<sockaddr_un, ChannelError> address(const std::string& path) {
     sockaddr_un a{};
@@ -452,7 +479,7 @@ std::expected<void, ChannelError> Channel::queue_frame(const std::vector<std::by
     std::vector<std::byte> framed(4 + payload.size());
     put_u32(framed.data(), static_cast<std::uint32_t>(payload.size()));
     std::memcpy(framed.data() + 4, payload.data(), payload.size());
-    out_.push_back({std::move(framed), {}});
+    out_.push_back({.bytes = std::move(framed)});
     return flush();
 }
 
@@ -490,8 +517,20 @@ std::expected<void, ChannelError> Channel::send(std::vector<std::byte> bytes, st
         return queue_frame(bytes);
     }
     if (bytes.size() > max_packet || fds.size() > max_fds) return std::unexpected(ChannelError::too_big);
-    out_.push_back({std::move(bytes), std::move(fds)});
+    Queued q{.bytes = std::move(bytes), .fd_count = fds.size()};
+    for (std::size_t i = 0; i < fds.size(); ++i) q.fds[i] = fds[i].get();
+    q.owned = std::move(fds);
+    out_.push_back(std::move(q));
     return flush();
+}
+
+std::expected<void, ChannelError> Channel::post(std::vector<std::byte> bytes, std::span<const int> fds,
+                                                std::shared_ptr<const void> keep) {
+    if (stream_ || bytes.size() > max_packet || fds.size() > max_fds) return std::unexpected(ChannelError::too_big);
+    Queued q{.bytes = std::move(bytes), .fd_count = fds.size(), .keep = std::move(keep)};
+    std::ranges::copy(fds, q.fds.begin());
+    out_.push_back(std::move(q));
+    return {};
 }
 
 std::size_t Channel::unsent() const {
@@ -529,30 +568,34 @@ std::expected<void, ChannelError> Channel::flush() {
         return {};
     }
     while (!out_.empty()) {
-        auto& p = out_.front();
-        iovec io{p.bytes.data(), p.bytes.size()};
-        msghdr msg{};
-        msg.msg_iov = &io;
-        msg.msg_iovlen = 1;
-        alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(int) * max_fds)> control{};
-        if (!p.fds.empty()) {
-            msg.msg_control = control.data();
-            msg.msg_controllen = CMSG_SPACE(sizeof(int) * p.fds.size());
+        const auto n = std::min(out_.size(), kBatch);
+        std::array<mmsghdr, kBatch> msgs{};
+        std::array<iovec, kBatch> io;
+        std::array<Control<max_fds>, kBatch> control;
+        for (std::size_t i = 0; i < n; ++i) {
+            auto& p = out_[i];
+            auto& msg = msgs[i].msg_hdr;
+            io[i] = {p.bytes.data(), p.bytes.size()};
+            msg.msg_iov = &io[i];
+            msg.msg_iovlen = 1;
+            if (p.fd_count == 0) continue;
+            control[i].bytes.fill(0);
+            msg.msg_control = control[i].bytes.data();
+            msg.msg_controllen = CMSG_SPACE(sizeof(int) * p.fd_count);
             cmsghdr* c = CMSG_FIRSTHDR(&msg);
             c->cmsg_level = SOL_SOCKET;
             c->cmsg_type = SCM_RIGHTS;
-            c->cmsg_len = CMSG_LEN(sizeof(int) * p.fds.size());
-            for (std::size_t i = 0; i < p.fds.size(); ++i) {
-                const int fd = p.fds[i].get();
-                std::memcpy(CMSG_DATA(c) + i * sizeof(int), &fd, sizeof(int));
-            }
+            c->cmsg_len = CMSG_LEN(sizeof(int) * p.fd_count);
+            std::memcpy(CMSG_DATA(c), p.fds.data(), sizeof(int) * p.fd_count);
         }
-        if (::sendmsg(socket_.get(), &msg, MSG_NOSIGNAL) < 0) {
+        const int sent = sendmmsg(socket_.get(), msgs.data(), static_cast<unsigned int>(n), MSG_NOSIGNAL);
+        if (sent < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) return {};
             if (errno == EINTR) continue;
             return std::unexpected(errno == EPIPE || errno == ECONNRESET ? ChannelError::closed : ChannelError::io);
         }
-        out_.pop_front();  // its fds close here: the receiver has its own copies
+        // Their fds are let go here: the receiver has its own copies.
+        out_.erase(out_.begin(), out_.begin() + sent);
     }
     return {};
 }
@@ -602,48 +645,65 @@ std::expected<std::vector<Packet>, ChannelError> Channel::receive() {
         if (closed && out.empty()) return std::unexpected(ChannelError::closed);
         return out;
     }
-    // Room for the largest packet, made once and never cleared: only what a
+    // Room for the largest packets, made once and never cleared: only what a
     // packet fills is ever touched. (A fresh zeroed buffer per call was 4 MB
     // of memory written for every key and every frame on a local link.)
-    thread_local const auto buf = std::make_unique_for_overwrite<std::byte[]>(max_packet);
+    thread_local const auto buf = std::make_unique_for_overwrite<std::byte[]>(kBatch * max_packet);
     for (;;) {
-        iovec io{buf.get(), max_packet};
-        msghdr msg{};
-        msg.msg_iov = &io;
-        msg.msg_iovlen = 1;
-        alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(int) * max_fds)> control{};
-        msg.msg_control = control.data();
-        msg.msg_controllen = control.size();
-        const ssize_t n = ::recvmsg(socket_.get(), &msg, MSG_CMSG_CLOEXEC);
-        if (n < 0) {
+        std::array<mmsghdr, kBatch> msgs{};
+        std::array<iovec, kBatch> io;
+        std::array<Control<max_fds>, kBatch> control;
+        for (std::size_t i = 0; i < kBatch; ++i) {
+            io[i] = {buf.get() + i * max_packet, max_packet};
+            auto& msg = msgs[i].msg_hdr;
+            msg.msg_iov = &io[i];
+            msg.msg_iovlen = 1;
+            msg.msg_control = control[i].bytes.data();
+            msg.msg_controllen = control[i].bytes.size();
+        }
+        const int got = recvmmsg(socket_.get(), msgs.data(), kBatch, MSG_CMSG_CLOEXEC, nullptr);
+        if (got < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) return out;
             if (errno == EINTR) continue;
             return std::unexpected(ChannelError::io);
         }
-        Packet p;
-        // Adopt every fd first, so none leaks even if the packet is refused.
-        for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c != nullptr; c = CMSG_NXTHDR(&msg, c)) {
-            if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
-            const auto count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-            for (std::size_t i = 0; i < count; ++i) {
-                int fd = -1;
-                std::memcpy(&fd, CMSG_DATA(c) + i * sizeof(int), sizeof(int));
+        // Every fd of every packet is adopted before any is judged, so none
+        // leaks when one is refused.
+        bool closed = false, truncated = false;
+        out.reserve(out.size() + static_cast<std::size_t>(got));
+        for (std::size_t i = 0; i < static_cast<std::size_t>(got); ++i) {
+            auto& msg = msgs[i].msg_hdr;
+            const std::size_t n = msgs[i].msg_len;
+            Packet p;
+            for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c != nullptr; c = CMSG_NXTHDR(&msg, c)) {
+                if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+                const auto count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+                for (std::size_t k = 0; k < count; ++k) {
+                    int fd = -1;
+                    std::memcpy(&fd, CMSG_DATA(c) + k * sizeof(int), sizeof(int));
 #ifdef I4_NO_SOCK_FLAGS
-                ::fcntl(fd, F_SETFD, FD_CLOEXEC);
+                    ::fcntl(fd, F_SETFD, FD_CLOEXEC);
 #endif
-                p.fds.emplace_back(fd);
+                    p.fds.emplace_back(fd);
+                }
             }
-        }
-        if (n == 0) {
+            if ((msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0) truncated = true;
             // SEQPACKET: zero bytes and no fds is the peer hanging up.
-            if (p.fds.empty()) {
-                if (!out.empty()) return out;
-                return std::unexpected(ChannelError::closed);
+            if (n == 0 && p.fds.empty()) {
+                closed = true;
+                break;
             }
+            const auto* bytes = buf.get() + i * max_packet;
+            p.bytes.assign(bytes, bytes + n);
+            out.push_back(std::move(p));
         }
-        if ((msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0) return std::unexpected(ChannelError::too_big);
-        p.bytes.assign(buf.get(), buf.get() + n);
-        out.push_back(std::move(p));
+        if (truncated) return std::unexpected(ChannelError::too_big);
+        if (closed) {
+            if (!out.empty()) return out;
+            return std::unexpected(ChannelError::closed);
+        }
+        // Fewer than there was room for: that was all of it.
+        if (kBatch > 1 && static_cast<std::size_t>(got) < kBatch) return out;
     }
 }
 

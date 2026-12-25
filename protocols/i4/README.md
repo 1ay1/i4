@@ -4,17 +4,18 @@
 (the presenter with the raw, tiles and buffer encodings, no video yet); the
 manager is specified, not yet served.** These files define the protocol
 `docs/DESIGN.md` describes.
-i4d serves the three on its peers' socket (below), and `i4-conform
---control`, `--input` and `--presenter` check them request by request
-against a real i4d. i4-head does not use them yet: it and i4d still speak
+i4d serves the three on its peers' socket (below), and with `--peers-remote
+tcp:HOST:PORT` across a network, in the control and blob lanes over TCP; no
+datagram lane yet. `i4-conform --control`, `--input` and `--presenter`
+check them request by request against a real i4d, the last two over the
+network too (`--across`). i4-head does not use them yet: it and i4d still speak
 the older link (`include/i4/link/protocol.hpp`). The
 build turns this XML into C++ types and compiles them with every other
 protocol.
 
 Not yet as the control XML says: no manager can be a peer yet, so `tell`
-for output 0 is answered by the window manager inside i4d and for any other
-output is `untold`; `spawn` ignores `output`; and the app list is scanned
-once, at start.
+is answered by the window manager inside i4d, and never `untold`; `spawn`
+ignores `output`; and the app list is scanned once, at start.
 
 That built-in manager's words are i3-msg's, in and out as UTF-8 text:
 
@@ -69,7 +70,7 @@ Not yet as the presenter XML says:
 | `i4-manager-v1.xml` | decide where windows go | `i4_manager_v1` |
 | `i4-presenter-v1.xml` | show the session on a screen | `i4_presenter_v1` |
 | `i4-input-v1.xml` | type and point into it | `i4_input_v1` |
-| `i4-control-v1.xml` | start programs, talk to a manager | `i4_control_v1` |
+| `i4-control-v1.xml` | start programs, talk to the manager | `i4_control_v1` |
 
 A peer binds the roles it wants. A head binds all four. A window manager
 binds `i4_manager_v1` (and `i4_control_v1` to start programs) and never
@@ -91,7 +92,8 @@ Taken from it:
 | input waits for the manage sequence after a binding | `binding(serial)` / `handled(serial)` | the key typed right after a chord meets what the chord did |
 | `op_start_pointer`, `op_delta`, `op_release` | `grab`, `drag`, `drag_end` | a move asked for by the window's own title bar has no binding to hang motion on |
 | `river_decoration_v1` | `i4_decoration_v1` | a presenter that knows no window manager must still show tabs and title bars |
-| layer-shell focus events, `session_locked` | `keyboard(holder)` | the manager must know a launcher or lock screen has the keyboard |
+| one manager for the session; a second is told `unavailable` | one manager; others wait, hearing everything (`claim`, `holder`) | one tree for one person, on however many screens; and a successor already knows it all |
+| layer-shell focus events, `session_locked` | `keyboard(who)` | the manager must know a launcher or lock screen has the keyboard |
 | `set_borders(edges, ...)` | `border(edges, ...)` | i3's `hide_edge_borders` |
 | `propose_dimensions(0, 0)` | `place` with size 0 | a dialog chooses its own size |
 | `decoration_hint`, `set_capabilities`, `window_interaction`, `stop_repeat`, `pointer_warp`, `show_window_menu_requested` | `decoration_hint`, `capabilities`, `interacted`, `binding(interrupted)`, `warp`, `asks(menu)` | the same reasons |
@@ -106,7 +108,6 @@ Different on purpose:
   sequence gives (place a window only once its real size is known) is done
   with `hide`, `dimensions`, `place`, `show`; what frame perfection needs is
   `settled`.
-- **river has one manager.** Here there is one per output.
 - **river's manager is a Wayland client** and decorates with `wl_surface`s.
   Here a manager is not a client of the application socket; a decoration's
   pixels travel on the link as every other frame does.
@@ -186,12 +187,19 @@ A server sends `i4_output_v1.damage` events in the same record as the
 `frame` they describe, before it.
 
 The `buffer` encoding (`frame_buffer`, `i4_buffer_v1`) needs real
-descriptors and is negotiated only on one machine.
+descriptors and is negotiated only on one machine: across a network an
+output may name it, and is sent the next encoding it named. A `raw` frame
+crosses with the `zstd` flag.
+
+A presenter whose link is still full with older frames is sent no more:
+frames are skipped, never queued, and the newest follows once there is
+room.
 
 ### Stream carriers (TCP, WebSocket)
 
 Inside the sealed link each packet is `u32 length` + bytes, as today
-(`src/transport/channel.hpp`). The first byte of a packet names its lane:
+(`src/transport/channel.hpp`; a WebSocket carrier is not written yet). The
+first byte of a packet names its lane:
 
 ```
 0x00  control   the rest is whole Wayland messages
@@ -283,7 +291,7 @@ and an exact frame follows once the node holds still.
 ## Limits
 
 - A control message is at most 4096 bytes; an `array` argument at most 2048.
-- A blob record is at most 256 MiB.
+- A blob record is at most 96 MiB, and holds at most 28 payloads.
 - Ids (output, window, node) are 32-bit, start at 1, and are never reused
   in a session. 0 always means "none".
 - Serials and generations are compared as serial numbers: `a` is newer than

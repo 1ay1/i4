@@ -21,6 +21,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "lanes.hpp"
 #include "proxy.hpp"
 #include "queue.hpp"
 
@@ -136,6 +137,9 @@ public:
 
     /// Adopt an already-connected socket (e.g. $WAYLAND_SOCKET).
     static std::unique_ptr<Connection> adopt(int fd);
+    /// Speak to whoever is at the other end of `carrier`, where descriptors
+    /// cannot travel (lanes.hpp). Everything else is as on a socket.
+    static std::unique_ptr<Connection> adopt(std::unique_ptr<Carrier> carrier);
 
     int fd() const { return fd_; }
     bool ok() const { return fd_ >= 0 && !err_; }
@@ -200,7 +204,10 @@ public:
             : conn_(c), lock_(c.out_mutex_), enc_{c.out_, c.out_fds_, 0} {
             enc_.begin(target, opcode);
         }
-        ~ScopedMessage() { enc_.end(); }
+        ~ScopedMessage() {
+            enc_.end();
+            if (conn_.lanes_) conn_.message_ended(enc_.header, made_);
+        }
 
         ScopedMessage(const ScopedMessage&) = delete;
         ScopedMessage& operator=(const ScopedMessage&) = delete;
@@ -214,7 +221,7 @@ public:
         /// the compositor rejects the second one with a confusing "invalid
         /// arguments" much later. libwayland holds its display mutex across
         /// exactly this pair for the same reason.
-        wire::id_t allocate_id() { return conn_.allocate_id(); }
+        wire::id_t allocate_id() { return made_ = conn_.allocate_id(); }
 
         wire::Encoder& encoder() { return enc_; }
         operator wire::Encoder&() { return enc_; }  // NOLINT(*-explicit)
@@ -223,6 +230,7 @@ public:
         Connection& conn_;
         std::unique_lock<std::mutex> lock_;
         wire::Encoder enc_;
+        wire::id_t made_ = 0;  // the object it creates, if any
     };
 
     /// Build one message. The returned object holds the send lock until it is
@@ -408,6 +416,15 @@ private:
 
     bool read_some();
     int drain();
+
+    // Where descriptors cannot travel (lanes.hpp); each is the counterpart
+    // of what a socket does in one call.
+    void message_ended(std::size_t header, wire::id_t made);
+    bool flush_carried();
+    bool read_carried();
+    int route_carried();
+    int deliver(Record r);
+
     void fail(Error::Kind k, std::string what) {
         std::lock_guard lock(state_mutex_);
         if (!err_) err_ = Error{k, std::move(what)};
@@ -488,6 +505,12 @@ private:
     std::size_t in_head_ = 0;  // words already consumed
     std::vector<int> in_fds_;
     std::size_t in_fd_head_ = 0;
+
+    std::unique_ptr<Lanes> lanes_;
+    std::vector<std::vector<std::byte>> arrived_;  // packets read, not yet routed
+    bool in_record_ = false;  // in_ is a record's messages, not the control lane
+    /// Which holder of its id each object is; under state_mutex_.
+    std::unordered_map<wire::id_t, std::uint64_t> births_;
 
     template <Interface I, std::uint32_t V>
     friend class Proxy;

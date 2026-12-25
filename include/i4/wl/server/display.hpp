@@ -33,12 +33,14 @@
 // unwatched. Nothing is deferred to a later call that may never come.
 #pragma once
 
+#include <array>
 #include <functional>
 #include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include "i4/wl/lanes.hpp"
 #include "i4/wl/server/resource.hpp"
 
 namespace i4::wl::server {
@@ -66,12 +68,28 @@ class Display;
 class Client {
 public:
     Client(Display* display, int fd);
+    /// One whose messages travel in lanes (lanes.hpp), not on a socket.
+    Client(Display* display, std::unique_ptr<Carrier> carrier);
     ~Client();
 
     Client(const Client&) = delete;
     Client& operator=(const Client&) = delete;
 
     int fd() const { return fd_; }
+    /// What the runtime knows this client's fd as (Display::Watch::key).
+    std::uint64_t key() const { return key_; }
+    /// Its descriptors arrive as copies of their bytes: memory cannot be
+    /// shared with it.
+    bool carried() const { return lanes_ != nullptr; }
+    /// Something waits for its carrier to take more: ready() it when its fd
+    /// can be written.
+    bool wants_write() const { return lanes_ && lanes_->carrier().wants_write(); }
+    /// The events for `object` from here to its next one with a descriptor
+    /// arrive with that one, and before it.
+    void together(wire::id_t object) {
+        std::lock_guard lock(out_mutex_);
+        if (lanes_) lanes_->together(out_, object);
+    }
     Display* display() const { return display_; }
     bool alive() const { return fd_ >= 0 && !disconnecting_; }
 
@@ -117,6 +135,8 @@ public:
 
     using RequestHandler = std::function<void(std::uint32_t opcode, wire::Decoder&)>;
 
+    /// `fd_counts` (by opcode) is not copied: it is the interface's own
+    /// table, which outlives every object.
     void add_object(wire::id_t id, RequestHandler h,
                     std::span<const std::size_t> fd_counts, std::uint32_t version = 1);
     void remove_object(wire::id_t id);
@@ -187,17 +207,55 @@ private:
     friend class Display;
 
     struct Object {
-        RequestHandler handler;
-        std::vector<std::size_t> fd_counts;
+        /// Shared, so one being run outlives its object's removal. Null: no
+        /// such object.
+        std::shared_ptr<const RequestHandler> handler;
+        std::span<const std::size_t> fd_counts;
         /// The version the client bound it at. A global's version is the
         /// one the client asked for in wl_registry.bind; any other object's
         /// is its creator's (the protocol's rule).
         std::uint32_t version = 1;
+        /// Which holder of its id it is (lanes.hpp). 0 on a socket.
+        std::uint64_t born = 0;
+    };
+
+    /// Objects by id. A client's ids are dense (it must use the lowest free
+    /// one), so theirs are places in an array: every message looks one up.
+    /// An id far past the rest, and the server's own (never reused), are in
+    /// a map instead.
+    class Objects {
+    public:
+        const Object* find(wire::id_t id) const {
+            if (id < near_.size() && near_[id].handler) return &near_[id];
+            if (far_.empty()) return nullptr;
+            const auto it = far_.find(id);
+            return it == far_.end() ? nullptr : &it->second;
+        }
+        void set(wire::id_t id, Object o) {
+            constexpr std::size_t kGap = 64;
+            if (id >= near_.size() + kGap || far_.contains(id)) {
+                far_[id] = std::move(o);
+                return;
+            }
+            if (id >= near_.size()) near_.resize(std::size_t{id} + 1);
+            near_[id] = std::move(o);
+        }
+        void erase(wire::id_t id) {
+            if (id < near_.size()) near_[id] = {};
+            far_.erase(id);
+        }
+
+    private:
+        std::vector<Object> near_;
+        std::map<wire::id_t, Object> far_;
     };
 
     bool read_some();
     int drain();
-    std::size_t fd_count_for(wire::id_t id, std::uint32_t opcode) const;
+    int dispatch_carried();
+    /// A record's messages, to the object it is for: now, once that object
+    /// is born, or never if it is gone.
+    int deliver(Record r);
 
     Display* display_ = nullptr;
     int fd_ = -1;
@@ -206,7 +264,7 @@ private:
     std::vector<std::function<void(Client&)>> destroy_listeners_;
 
     mutable std::mutex mutex_;
-    std::map<wire::id_t, Object> objects_;
+    Objects objects_;
     std::vector<wire::id_t> registries_;  // for global_remove broadcasts
     wire::id_t next_id_ = 0xff000000u;
 
@@ -217,8 +275,14 @@ private:
 
     std::vector<wire::word> in_;
     std::size_t in_head_ = 0;
+    /// The bytes of a word not all here yet: a read can end anywhere.
+    std::array<std::byte, sizeof(wire::word)> in_part_{};
+    std::size_t in_part_size_ = 0;
     std::vector<int> in_fds_;
     std::size_t in_fd_head_ = 0;
+
+    std::unique_ptr<Lanes> lanes_;
+    bool in_record_ = false;  // in_ is a record's messages, not the control lane
 
     std::uint64_t key_ = 0;  // what the runtime knows this client's fd as
 };
@@ -328,6 +392,9 @@ public:
     /// a socketpair and calls this with the other, so the child never has to
     /// find the display by name. (wl_client_create)
     Client* create_client(int fd);
+    /// Serve whoever is at the other end of `carrier`. Watched like an
+    /// accepted client.
+    Client* create_client(std::unique_ptr<Carrier> carrier);
 
     void remove_global(std::uint32_t name);
 

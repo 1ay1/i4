@@ -80,9 +80,8 @@ constexpr std::uint32_t kKeyA = 30, kKeyB = 48, kLeft = 0x110;
 
 }  // namespace
 
-int input(const std::string& display) {
-    const std::string peers = "i4-peers." + display;
-    std::printf("i4-conform --input: i4_input_v1 on %s\n", peers.c_str());
+int input(const std::string& display, const Peers& peers) {
+    std::printf("i4-conform --input: i4_input_v1 on %s\n", peers.address.c_str());
     failures = 0;
 
     // -- the application: one window, and everything its seat tells it ---------
@@ -182,11 +181,8 @@ int input(const std::string& display) {
     surface.send<wl_surface::requests::commit>();  // "configure me"
 
     // -- the input peer ---------------------------------------------------------
-    auto peer = Connection::connect(err, peers.c_str());
-    if (!peer) {
-        std::fprintf(stderr, "i4-conform: %s: %s\n", peers.c_str(), err.what.c_str());
-        return 2;
-    }
+    auto peer = dial(peers);
+    if (!peer) return 2;
     auto peer_globals = Registry<Core>::discover(*peer, Proxy<wl_display>{peer.get(), 1});
     auto bound = peer_globals.bind<I, 1>();
     expect(bound.has_value(), "the peers' socket offers i4_input_v1");
@@ -267,7 +263,7 @@ int input(const std::string& display) {
     // held is let go as if it had left.
     heard.keys.clear();
     {
-        auto rude = Connection::connect(err, peers.c_str());
+        auto rude = dial(peers);
         if (!rude) return 2;
         auto rude_globals = Registry<Core>::discover(*rude, Proxy<wl_display>{rude.get(), 1});
         auto rude_bound = rude_globals.bind<I, 1>();

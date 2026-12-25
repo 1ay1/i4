@@ -9,10 +9,11 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <deque>
 #include <limits>
-#include <map>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "../remote/tiles.hpp"
@@ -34,17 +35,23 @@ struct DamageLog {
     static constexpr std::size_t kRects = 32;    // per commit, before they become one
     static constexpr std::size_t kCommits = 64;  // remembered
 
-    /// Rectangles (x, y, w, h) in buffer pixels, by the commit whose frame
-    /// they are part of.
-    std::map<std::uint64_t, std::vector<remote::Rect>> by_commit;
+    /// Rectangles (x, y, w, h) in buffer pixels, with the commit whose frame
+    /// they are part of. Oldest first.
+    struct Entry {
+        std::uint64_t commit;
+        std::vector<remote::Rect> rects;
+    };
+    std::deque<Entry> by_commit;
     /// The newest commit forgotten.
     std::uint64_t floor = 0;
 
     /// `rects` are part of commit `commit`'s frame.
     void note(std::uint64_t commit, std::span<const remote::Rect> rects) {
-        auto& at = by_commit[commit];
+        const auto something = [](const remote::Rect& r) { return r[2] > 0 && r[3] > 0; };
+        if (std::ranges::none_of(rects, something)) return;
+        auto& at = entry(commit);
         for (const auto& r : rects)
-            if (r[2] > 0 && r[3] > 0) at.push_back(r);
+            if (something(r)) at.push_back(r);
         if (at.size() > kRects) {
             // A client listing every glyph: one rectangle around them all
             // (the encoder reads whole rows anyway).
@@ -58,11 +65,6 @@ struct DamageLog {
             const auto len = [](std::int64_t n) { return static_cast<std::int32_t>(std::min(n, hi)); };
             at = {{static_cast<std::int32_t>(x0), static_cast<std::int32_t>(y0), len(x1 - x0), len(y1 - y0)}};
         }
-        if (at.empty()) by_commit.erase(commit);
-        while (by_commit.size() > kCommits) {
-            floor = by_commit.begin()->first;
-            by_commit.erase(by_commit.begin());
-        }
     }
 
     /// What changed after commit `seen`, up to and including commit `upto`.
@@ -70,8 +72,9 @@ struct DamageLog {
     [[nodiscard]] std::optional<std::vector<remote::Rect>> since(std::uint64_t seen, std::uint64_t upto) const {
         if (seen < floor) return std::nullopt;
         std::vector<remote::Rect> out;
-        for (auto it = by_commit.upper_bound(seen); it != by_commit.end() && it->first <= upto; ++it)
-            out.insert(out.end(), it->second.begin(), it->second.end());
+        for (auto it = std::ranges::upper_bound(by_commit, seen, {}, &Entry::commit); it != by_commit.end() && it->commit <= upto;
+             ++it)
+            out.insert(out.end(), it->rects.begin(), it->rects.end());
         return out;
     }
 
@@ -80,6 +83,27 @@ struct DamageLog {
     void forget(std::uint64_t commit) {
         by_commit.clear();
         floor = commit;
+    }
+
+private:
+    /// Where `commit`'s rectangles go. Nearly always it is the newest commit
+    /// yet, and the oldest one's memory is used again for it.
+    std::vector<remote::Rect>& entry(std::uint64_t commit) {
+        if (!by_commit.empty() && by_commit.back().commit >= commit) {
+            const auto it = std::ranges::lower_bound(by_commit, commit, {}, &Entry::commit);
+            if (it->commit == commit) return it->rects;
+            // Older than others here. The log may hold one more until the
+            // next commit; none is forgotten for one that old.
+            return by_commit.insert(it, Entry{commit, {}})->rects;
+        }
+        std::vector<remote::Rect> rects;
+        while (by_commit.size() >= kCommits) {
+            floor = by_commit.front().commit;
+            rects = std::move(by_commit.front().rects);
+            by_commit.pop_front();
+        }
+        rects.clear();
+        return by_commit.emplace_back(Entry{commit, std::move(rects)}).rects;
     }
 };
 

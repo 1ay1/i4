@@ -10,8 +10,12 @@
 //   buffer  the application's own memory, in place: a wl_shm pool, or a GPU
 //           buffer in a layout the output said it samples (`format`)
 //   tiles   what changed since the output's last frame, lossless
-//   raw     every pixel, a copy
+//   raw     every pixel, a copy (one zstd frame of it, across a network)
 // with the application's damage since the output's last frame before it.
+//
+// Across a network memory is not shared, so `buffer` is never chosen; and an
+// output whose link is full is sent nothing until there is room, then each
+// window's newest frame.
 //
 // Not yet as the XML says:
 //   * no video encoding is produced (an output that names one is sent the
@@ -39,9 +43,11 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <utility>
 
 #include <i4/wl/proto/i4_presenter_v1.hpp>
 
+#include "../transport/carrier.hpp"
 #include "host.hpp"
 #include "i4/base/match.hpp"
 
@@ -131,7 +137,8 @@ void Host::bind_presenter(srv::Client& client, std::uint32_t version, id_t id) {
             if (auto* o = out()) o->width = w, o->height = h, o->scale = scale, o->refresh = refresh;
         });
         ol->on<O::requests::encoding>(
-            [out](O::encoding e, O::chroma, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) {
+            [out, &client](O::encoding e, O::chroma, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) {
+                if (e == O::encoding::buffer && client.carried()) return;
                 if (auto* o = out(); o && !o->ready && std::ranges::find(o->encodings, code(e)) == o->encodings.end())
                     o->encodings.push_back(code(e));
             });
@@ -308,7 +315,33 @@ void Host::buffer_gone(const Key& buffer) {
         }
     // Nothing else may come of the request that destroyed it: the peers'
     // side is not otherwise written to until something does.
-    if (told) peers_.flush_clients();
+    if (told) {
+        peers_.flush_clients();
+        settle_peers();
+    }
+}
+
+void Host::accept_peer() {
+    auto ch = transport::Channel::accept(peers_listener_, &options_.remote_key);
+    if (ch) (void)peers_.create_client(std::make_unique<transport::ChannelCarrier>(std::move(*ch)));
+}
+
+void Host::settle_peers() {
+    bool sent = false;
+    for (auto& [output, o] : presenters_) {
+        if (o.behind.empty() || output.first->wants_write()) continue;
+        for (auto w : std::exchange(o.behind, {})) send_frame(output, o, w);
+        sent = true;
+    }
+    if (sent) peers_.flush_clients();
+    for (const auto& c : peers_.clients()) {
+        const bool want = c->wants_write();
+        if (want == peers_writing_.contains(c->key())) continue;
+        const auto r = peer_regs_.find(c->key());
+        if (r == peer_regs_.end() || !r->second.modify(want ? jaal::interest::read_write : jaal::interest::read)) continue;
+        if (want) peers_writing_.insert(c->key());
+        else peers_writing_.erase(c->key());
+    }
 }
 
 void Host::send_frame(const Key& output, Output& o, wm::WindowId window) {
@@ -316,6 +349,14 @@ void Host::send_frame(const Key& output, Output& o, wm::WindowId window) {
     if (!s || !s->toplevel || !s->content) return;
     const auto content = s->toplevel->generation;
     auto& told = o.nodes[window];
+    if (output.first->wants_write()) {
+        // Still sending an older frame. This one is skipped, not queued, and
+        // the application's memory is held for nothing older than it.
+        o.behind.insert(window);
+        if (content > 0) told.newest = std::max(told.newest, content - 1);
+        free_frames(o, window, told);
+        return;
+    }
     const Key buffer{s->client, *s->content};
     const auto b = buffers_.find(buffer);
     const auto* shm = b == buffers_.end() ? nullptr : std::get_if<ShmBuffer>(&b->second);
@@ -382,17 +423,29 @@ void Host::send_frame(const Key& output, Output& o, wm::WindowId window) {
     };
     const auto as_raw = [&]() -> std::optional<Carried> {
         const auto row = static_cast<std::size_t>(shm->width) * 4, size = row * static_cast<std::size_t>(shm->height);
-        auto fd = file_of(size, [&](std::byte* px) {
+        const auto read = [&](std::byte* px) {
             bool whole = true;
             for (std::int32_t y = 0; whole && y < shm->height; ++y) {
                 const auto from = static_cast<off_t>(shm->offset) + static_cast<off_t>(y) * shm->stride;
                 whole = ::pread(shm->pool->fd.get(), px + static_cast<std::size_t>(y) * row, row, from) == static_cast<ssize_t>(row);
             }
             return whole;
-        });
-        if (!fd) return std::nullopt;
+        };
         auto flags = O::flags::exact | O::flags::alone;
         if (shm->format == Shm::argb8888) flags |= O::flags::alpha;
+        if (output.first->carried()) {
+            std::vector<std::byte> px(size);
+            const auto packed = read(px.data()) ? remote::squeeze(px) : std::nullopt;
+            if (!packed) return std::nullopt;
+            auto fd = file_of(packed->size(), [&](std::byte* to) {
+                std::memcpy(to, packed->data(), packed->size());
+                return true;
+            });
+            if (!fd) return std::nullopt;
+            return Carried{O::encoding::raw, flags | O::flags::zstd, std::move(fd), static_cast<std::uint32_t>(packed->size()), 0};
+        }
+        auto fd = file_of(size, read);
+        if (!fd) return std::nullopt;
         return Carried{O::encoding::raw, flags, std::move(fd), static_cast<std::uint32_t>(size), 0};
     };
 
@@ -424,6 +477,7 @@ void Host::send_frame(const Key& output, Output& o, wm::WindowId window) {
     const auto generation = ++told.generation;
     told.sent[generation] = content;
     while (told.sent.size() > kUnshown) told.sent.erase(told.sent.begin());
+    output.first->together(output.second);
     if (damage)
         for (const auto& d : *damage) {
             const auto x0 = std::clamp<std::int64_t>(d[0], 0, width), x1 = std::clamp<std::int64_t>(std::int64_t{d[0]} + d[2], 0, width);
